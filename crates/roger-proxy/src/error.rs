@@ -123,6 +123,12 @@ pub enum DataPlaneError {
     /// Synchronization setup failed.
     #[error(transparent)]
     Sync(Box<SyncError>),
+    /// A configured listener is unsupported or duplicated.
+    #[error("invalid data-plane listener: {0}")]
+    InvalidListener(String),
+    /// A background worker thread failed to start or panicked.
+    #[error("data-plane worker thread failed: {0}")]
+    Thread(String),
 }
 
 impl From<SyncError> for DataPlaneError {

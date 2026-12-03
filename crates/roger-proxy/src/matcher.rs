@@ -85,14 +85,13 @@ impl Matcher {
                     continue;
                 }
             };
-            let router = routers.entry(fast.host.clone()).or_default();
-            if insert_fast_patterns(router, &fast.prefix, index).is_err() {
+            let mut candidate_router = routers.get(&fast.host).cloned().unwrap_or_default();
+            if insert_fast_patterns(&mut candidate_router, &fast.prefix, index).is_err() {
                 slow_routes.push(index);
                 *kind = RouteKind::Slow;
-                // A partially inserted route is harmless because the candidate
-                // is cross-checked against the retained fast metadata below.
                 continue;
             }
+            routers.insert(fast.host, candidate_router);
         }
 
         Ok(Self {
@@ -117,21 +116,23 @@ impl Matcher {
             .and_then(|router| router.at(request.path).ok())
             .map(|matched| *matched.value);
 
-        let end = fast_candidate.map_or(self.routes.len(), |index| index + 1);
-        for (index, kind) in self.kinds.iter().enumerate().take(end) {
-            let matches = match kind {
-                RouteKind::Fast(fast) => {
-                    host.as_deref() == Some(fast.host.as_str())
-                        && path_prefix_matches(request.path, &fast.prefix)
+        if let Some(fast_index) = fast_candidate {
+            for &slow_index in self
+                .slow_routes
+                .iter()
+                .take_while(|&&index| index < fast_index)
+            {
+                if ast_matches(&self.routes[slow_index].match_ast, request) {
+                    return Some(Arc::clone(&self.routes[slow_index]));
                 }
-                RouteKind::Slow => ast_matches(&self.routes[index].match_ast, request),
-            };
-            if matches {
-                return Some(Arc::clone(&self.routes[index]));
             }
+            return Some(Arc::clone(&self.routes[fast_index]));
         }
 
-        None
+        self.slow_routes.iter().find_map(|&index| {
+            ast_matches(&self.routes[index].match_ast, request)
+                .then(|| Arc::clone(&self.routes[index]))
+        })
     }
 
     /// Number of routes compiled into the per-host fast router.

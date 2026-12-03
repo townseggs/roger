@@ -25,7 +25,8 @@ use roger_ir::{
     TlsBundle,
 };
 use roger_proxy::{
-    ConfigSyncConfig, ConfigSyncer, DynamicProxy, ProxyRuntime,
+    ConfigSyncConfig, ConfigSyncer, DataPlane, DataPlaneConfig, DynamicProxy, ProxyRuntime,
+    StaticListenerConfig,
     proto::{
         compiled_ir_to_proto, compute_hash,
         proto::{
@@ -324,6 +325,10 @@ async fn wait_for_request(
             match events.recv().await.expect("mock event channel") {
                 MockEvent::Hello => {}
                 MockEvent::Request(request) => {
+                    assert!(
+                        !matches!(&request.payload, Some(RequestPayload::SnapshotRequest(_))),
+                        "ConfigSyncer must rely on Hello.known_hash instead of forcing a snapshot"
+                    );
                     let matched = match &request.payload {
                         Some(RequestPayload::Ack(ack)) if expect_ack => {
                             ack.snapshot_hash == expected_hash
@@ -386,6 +391,14 @@ async fn grpc_snapshot_push_forwards_hot_updates_and_nacks_bad_config() {
 
     let ack = wait_for_request(&mut event_rx, &initial_hash, true).await;
     assert!(matches!(ack.payload, Some(RequestPayload::Ack(_))));
+    while let Ok(Some(MockEvent::Request(request))) =
+        timeout(Duration::from_millis(50), event_rx.recv()).await
+    {
+        assert!(
+            !matches!(request.payload, Some(RequestPayload::SnapshotRequest(_))),
+            "reconnect Hello must not be followed by a forced SnapshotRequest"
+        );
+    }
     assert_eq!(runtime.snapshot().snapshot_hash(), initial_hash);
 
     let (headers, body) = http_get(proxy_address, "/initial").await;
@@ -525,6 +538,75 @@ async fn config_sync_connects_over_a_unix_domain_socket() {
     shutdown_tx.send(true).unwrap();
     sync.abort();
     server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn config_sync_exits_promptly_when_shutdown_is_requested() {
+    let initial_ir = sample_ir(
+        "127.0.0.1:41894".parse().unwrap(),
+        "127.0.0.1:41895".parse().unwrap(),
+        "shutdown-v1",
+    );
+    let initial_hash = compute_hash(&initial_ir);
+    let (_command_tx, command_rx) = mpsc::unbounded_channel();
+    let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+    let mock = MockConfigSync {
+        initial: snapshot(initial_ir),
+        commands: Arc::new(Mutex::new(Some(command_rx))),
+        events: event_tx,
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        tonic::transport::Server::builder()
+            .add_service(ConfigSyncServer::new(mock))
+            .serve_with_incoming(TcpListenerStream::new(listener))
+            .await
+            .unwrap();
+    });
+
+    let runtime = ProxyRuntime::new();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let syncer = ConfigSyncer::new(
+        runtime.clone(),
+        ConfigSyncConfig::new(format!("tcp://{address}"), "shutdown-test"),
+    );
+    let sync = tokio::spawn(async move {
+        syncer.run(shutdown_rx).await;
+    });
+    wait_for_request(&mut event_rx, &initial_hash, true).await;
+
+    shutdown_tx.send(true).unwrap();
+    timeout(Duration::from_secs(1), sync)
+        .await
+        .expect("ConfigSyncer must observe shutdown while its response stream remains open")
+        .unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn static_listener_allows_cold_start_without_an_initial_snapshot() {
+    let mut config = DataPlaneConfig::new(ConfigSyncConfig::new(
+        "tcp://127.0.0.1:1",
+        "cold-start-test",
+    ));
+    config.static_listeners.push(StaticListenerConfig::new(
+        "public",
+        "127.0.0.1:41896",
+        ListenerProtocol::Http,
+    ));
+    let budget = std::time::Instant::now() + Duration::from_millis(500);
+    let prepared = DataPlane::new(config).bootstrap().await.unwrap();
+    assert_eq!(prepared.listener_count(), 1);
+    assert!(std::time::Instant::now() < budget);
+}
+
+#[test]
+fn config_syncer_can_be_constructed_outside_a_tokio_runtime() {
+    let _syncer = ConfigSyncer::new(
+        ProxyRuntime::new(),
+        ConfigSyncConfig::new("tcp://127.0.0.1:1", "outside-runtime"),
+    );
 }
 
 fn test_certificate(common_name: &str) -> (Vec<u8>, Vec<u8>) {

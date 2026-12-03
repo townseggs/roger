@@ -22,6 +22,8 @@ pub use runtime::{
     BuildOutcome, CachedSnapshot, ClusterRuntime, ListenerRuntime, ProxyRuntime, RuntimeState,
     build_runtime_state,
 };
-pub use service::{DataPlane, DataPlaneConfig};
+pub use service::{
+    DataPlane, DataPlaneConfig, DataPlaneHandle, PreparedDataPlane, StaticListenerConfig,
+};
 pub use sync::{ConfigSyncConfig, ConfigSyncer};
 pub use tls::{DynamicTls, PreparsedCertificate, SniIndex};
