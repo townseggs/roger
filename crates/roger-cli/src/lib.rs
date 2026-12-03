@@ -1,12 +1,21 @@
-//! Command-line configuration and process lifecycle for Roger.
+//! Command-line configuration, runtime composition, and process lifecycle.
 
-use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
-
-use clap::{Args, Parser, Subcommand};
-use roger_control::{
-    AggregatorConfig, CompiledSnapshot, ControlError, ListenEndpoint, SyncHub, serve_admin,
-    serve_grpc, wait_for_shutdown,
+use std::{
+    net::{IpAddr, SocketAddr},
+    path::PathBuf,
+    sync::Arc,
+    time::Duration,
 };
+
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use roger_control::{
+    Aggregator, AggregatorConfig, AggregatorError, CompiledSnapshot, ControlError, ListenEndpoint,
+    ProviderRef, SyncHub, serve_admin, serve_grpc, wait_for_shutdown,
+};
+use roger_ir::ListenerProtocol;
+use roger_provider_docker::{DockerMode, DockerProvider, DockerProviderConfig, SwarmEndpointMode};
+use roger_provider_file::{FileProvider, FileProviderConfig};
+use roger_proxy::{ConfigSyncConfig, DataPlane, DataPlaneConfig, StaticListenerConfig};
 use thiserror::Error;
 use tokio::{
     sync::watch,
@@ -42,6 +51,44 @@ pub enum Command {
     Proxy(ProxyArgs),
 }
 
+/// Docker discovery mode exposed by the CLI.
+#[derive(Debug, Clone, Copy, Default, ValueEnum)]
+pub enum DockerModeArg {
+    /// Inspect local standalone containers.
+    #[default]
+    Standalone,
+    /// Poll Swarm services and tasks.
+    Swarm,
+}
+
+impl From<DockerModeArg> for DockerMode {
+    fn from(value: DockerModeArg) -> Self {
+        match value {
+            DockerModeArg::Standalone => Self::Standalone,
+            DockerModeArg::Swarm => Self::Swarm,
+        }
+    }
+}
+
+/// Swarm endpoint strategy exposed by the CLI.
+#[derive(Debug, Clone, Copy, Default, ValueEnum)]
+pub enum SwarmEndpointModeArg {
+    /// Use service virtual IPs.
+    Vip,
+    /// Use individual task addresses.
+    #[default]
+    Task,
+}
+
+impl From<SwarmEndpointModeArg> for SwarmEndpointMode {
+    fn from(value: SwarmEndpointModeArg) -> Self {
+        match value {
+            SwarmEndpointModeArg::Vip => Self::Vip,
+            SwarmEndpointModeArg::Task => Self::Task,
+        }
+    }
+}
+
 /// Control-plane process arguments.
 #[derive(Debug, Clone, Args)]
 pub struct ControlArgs {
@@ -51,13 +98,40 @@ pub struct ControlArgs {
     /// Admin HTTP listen address.
     #[arg(long, default_value = "127.0.0.1:9090")]
     pub admin_listen: SocketAddr,
-    /// File provider configuration paths.
+    /// YAML file provider configuration paths.
     #[arg(long = "file-provider")]
     pub file_providers: Vec<PathBuf>,
-    /// Docker provider socket or endpoint.
-    #[arg(long = "docker-provider")]
-    pub docker_providers: Vec<String>,
-    /// Merged configuration debounce period.
+    /// PEM certificate and private-key directory.
+    #[arg(long)]
+    pub cert_dir: Option<PathBuf>,
+    /// Enable Docker-provider discovery using Docker CLI environment/context.
+    #[arg(long)]
+    pub docker_provider: bool,
+    /// Docker standalone or Swarm discovery mode.
+    #[arg(long, value_enum, default_value_t)]
+    pub docker_mode: DockerModeArg,
+    /// Swarm endpoint strategy.
+    #[arg(long, value_enum, default_value_t)]
+    pub swarm_endpoint_mode: SwarmEndpointModeArg,
+    /// Preferred Docker network.
+    #[arg(long)]
+    pub docker_network: Option<String>,
+    /// Prefer published host bindings over container/task addresses.
+    #[arg(long)]
+    pub docker_bind_port_ip: bool,
+    /// Address used for host-network and unspecified Docker addresses.
+    #[arg(long)]
+    pub fallback_node_ip: Option<IpAddr>,
+    /// Listener address emitted for Docker HTTP routes.
+    #[arg(long)]
+    pub docker_http_listen: Option<String>,
+    /// Listener address emitted for Docker TLS routes.
+    #[arg(long, default_value = "0.0.0.0:443")]
+    pub docker_https_listen: String,
+    /// Docker standalone reconciliation and Swarm polling interval.
+    #[arg(long, default_value_t = 60)]
+    pub docker_reconcile_seconds: u64,
+    /// Provider and aggregate merge debounce period.
     #[arg(long, default_value_t = 200)]
     pub debounce_ms: u64,
 }
@@ -67,7 +141,21 @@ impl ControlArgs {
     pub fn provider_config(&self) -> ProviderLaunchConfig {
         ProviderLaunchConfig {
             file_paths: self.file_providers.clone(),
-            docker_endpoints: self.docker_providers.clone(),
+            certificate_dir: self.cert_dir.clone(),
+            provider_debounce: Duration::from_millis(self.debounce_ms.max(1)),
+            docker: self.docker_provider.then(|| DockerLaunchConfig {
+                mode: self.docker_mode.into(),
+                swarm_endpoint_mode: self.swarm_endpoint_mode.into(),
+                network: self.docker_network.clone(),
+                use_bind_port_ip: self.docker_bind_port_ip,
+                fallback_node_ip: self.fallback_node_ip,
+                http_listen: self
+                    .docker_http_listen
+                    .clone()
+                    .unwrap_or_else(|| "0.0.0.0:80".to_owned()),
+                https_listen: self.docker_https_listen.clone(),
+                reconcile_interval: Duration::from_secs(self.docker_reconcile_seconds.max(1)),
+            }),
         }
     }
 
@@ -88,12 +176,18 @@ pub struct ProxyArgs {
     /// Proxy traffic listen address.
     #[arg(long, default_value = "0.0.0.0:8080")]
     pub listen: SocketAddr,
-    /// Optional proxy admin listen address.
+    /// Optional proxy admin listen address reserved for future integration.
     #[arg(long)]
     pub admin_listen: Option<SocketAddr>,
     /// Stable proxy client identity.
     #[arg(long, default_value = "roger-proxy")]
     pub client_id: String,
+    /// Static cold-start listener ID expected in control-plane snapshots.
+    #[arg(long, default_value = "web")]
+    pub listener_id: String,
+    /// Optional last-known-good snapshot cache.
+    #[arg(long)]
+    pub cache_path: Option<PathBuf>,
 }
 
 impl ProxyArgs {
@@ -104,6 +198,8 @@ impl ProxyArgs {
             listen: self.listen,
             admin_listen: self.admin_listen,
             client_id: self.client_id.clone(),
+            listener_id: self.listener_id.clone(),
+            cache_path: self.cache_path.clone(),
         }
     }
 }
@@ -120,24 +216,79 @@ pub struct StandaloneArgs {
     /// Proxy traffic listen address.
     #[arg(long, default_value = "0.0.0.0:8080")]
     pub listen: SocketAddr,
-    /// File provider configuration paths.
+    /// YAML file provider configuration paths.
     #[arg(long = "file-provider")]
     pub file_providers: Vec<PathBuf>,
-    /// Docker provider socket or endpoint.
-    #[arg(long = "docker-provider")]
-    pub docker_providers: Vec<String>,
-    /// Merged configuration debounce period.
+    /// PEM certificate and private-key directory.
+    #[arg(long)]
+    pub cert_dir: Option<PathBuf>,
+    /// Enable Docker-provider discovery using Docker CLI environment/context.
+    #[arg(long)]
+    pub docker_provider: bool,
+    /// Docker standalone or Swarm discovery mode.
+    #[arg(long, value_enum, default_value_t)]
+    pub docker_mode: DockerModeArg,
+    /// Swarm endpoint strategy.
+    #[arg(long, value_enum, default_value_t)]
+    pub swarm_endpoint_mode: SwarmEndpointModeArg,
+    /// Preferred Docker network.
+    #[arg(long)]
+    pub docker_network: Option<String>,
+    /// Prefer published host bindings over container/task addresses.
+    #[arg(long)]
+    pub docker_bind_port_ip: bool,
+    /// Address used for host-network and unspecified Docker addresses.
+    #[arg(long)]
+    pub fallback_node_ip: Option<IpAddr>,
+    /// Override the Docker HTTP listener; defaults to the proxy listen address.
+    #[arg(long)]
+    pub docker_http_listen: Option<String>,
+    /// Listener address emitted for Docker TLS routes.
+    #[arg(long, default_value = "0.0.0.0:443")]
+    pub docker_https_listen: String,
+    /// Docker standalone reconciliation and Swarm polling interval.
+    #[arg(long, default_value_t = 60)]
+    pub docker_reconcile_seconds: u64,
+    /// Provider and aggregate merge debounce period.
     #[arg(long, default_value_t = 200)]
     pub debounce_ms: u64,
+    /// Optional last-known-good proxy snapshot cache.
+    #[arg(long)]
+    pub cache_path: Option<PathBuf>,
 }
 
 /// Provider startup configuration passed to the integration hook.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct ProviderLaunchConfig {
-    /// File provider configuration paths.
+    /// YAML file provider configuration paths.
     pub file_paths: Vec<PathBuf>,
-    /// Docker provider endpoints.
-    pub docker_endpoints: Vec<String>,
+    /// PEM certificate and private-key directory.
+    pub certificate_dir: Option<PathBuf>,
+    /// Provider-internal filesystem debounce.
+    pub provider_debounce: Duration,
+    /// Optional Docker provider.
+    pub docker: Option<DockerLaunchConfig>,
+}
+
+/// Docker provider startup configuration.
+#[derive(Debug, Clone)]
+pub struct DockerLaunchConfig {
+    /// Discovery mode.
+    pub mode: DockerMode,
+    /// Swarm endpoint strategy.
+    pub swarm_endpoint_mode: SwarmEndpointMode,
+    /// Preferred Docker network.
+    pub network: Option<String>,
+    /// Prefer published host bindings.
+    pub use_bind_port_ip: bool,
+    /// Fallback node address.
+    pub fallback_node_ip: Option<IpAddr>,
+    /// Listen address emitted for HTTP routes.
+    pub http_listen: String,
+    /// Listen address emitted for TLS routes.
+    pub https_listen: String,
+    /// Poll/reconcile interval.
+    pub reconcile_interval: Duration,
 }
 
 /// Proxy startup configuration passed to the integration hook.
@@ -147,13 +298,17 @@ pub struct ProxyRuntimeConfig {
     pub control_endpoint: ListenEndpoint,
     /// Proxy traffic listen address.
     pub listen: SocketAddr,
-    /// Optional proxy admin address.
+    /// Optional proxy admin address reserved for future integration.
     pub admin_listen: Option<SocketAddr>,
     /// Stable client identity.
     pub client_id: String,
+    /// Static listener ID.
+    pub listener_id: String,
+    /// Optional last-known-good cache.
+    pub cache_path: Option<PathBuf>,
 }
 
-/// Integration seam for provider and proxy implementations landing from other agents.
+/// Integration seam retained for tests and alternate process composition.
 pub trait RuntimeHooks: Send + Sync {
     /// Starts provider aggregation and returns its background tasks.
     fn start_providers(
@@ -162,53 +317,86 @@ pub trait RuntimeHooks: Send + Sync {
         aggregator: AggregatorConfig,
         snapshots: watch::Sender<Option<Arc<CompiledSnapshot>>>,
         shutdown: watch::Receiver<bool>,
-    ) -> Result<Vec<JoinHandle<()>>, CliError>;
+    ) -> Result<Vec<RuntimeTask>, CliError>;
 
     /// Starts the data-plane proxy and returns its background tasks.
     fn start_proxy(
         &self,
         config: &ProxyRuntimeConfig,
         shutdown: watch::Receiver<bool>,
-    ) -> Result<Vec<JoinHandle<()>>, CliError>;
+    ) -> Result<Vec<RuntimeTask>, CliError>;
 }
 
-/// Placeholder hook used until provider and proxy crates are integrated.
-pub struct PlaceholderRuntimeHooks;
+/// Background task that reports runtime startup failures.
+pub type RuntimeTask = JoinHandle<Result<(), CliError>>;
 
-impl RuntimeHooks for PlaceholderRuntimeHooks {
+/// Production provider and Pingora integration.
+pub struct IntegratedRuntimeHooks;
+
+impl RuntimeHooks for IntegratedRuntimeHooks {
     fn start_providers(
         &self,
         config: &ProviderLaunchConfig,
-        _aggregator: AggregatorConfig,
+        aggregator_config: AggregatorConfig,
         snapshots: watch::Sender<Option<Arc<CompiledSnapshot>>>,
         shutdown: watch::Receiver<bool>,
-    ) -> Result<Vec<JoinHandle<()>>, CliError> {
-        let file_count = config.file_paths.len();
-        let docker_count = config.docker_endpoints.len();
-        let task = tokio::spawn(async move {
-            let _snapshots = snapshots;
-            if file_count > 0 || docker_count > 0 {
-                eprintln!(
-                    "provider integration is not connected yet; requests retained: file={}, docker={}",
-                    file_count, docker_count
-                );
-            }
-            wait_for_shutdown(shutdown).await;
+    ) -> Result<Vec<RuntimeTask>, CliError> {
+        let providers = build_providers(config)?;
+        let aggregator = Aggregator::new(providers, aggregator_config)?;
+        let mut source = aggregator.subscribe();
+        let aggregator_shutdown = shutdown.clone();
+        let aggregator_task = tokio::spawn(async move {
+            aggregator
+                .run(aggregator_shutdown)
+                .await
+                .map_err(CliError::Aggregator)
         });
-        Ok(vec![task])
+        let bridge_task = tokio::spawn(async move {
+            while source.changed().await.is_ok() {
+                let snapshot = source.borrow().clone();
+                if let Some(snapshot) = snapshot {
+                    let _ = snapshots.send(Some(snapshot));
+                }
+            }
+            Ok(())
+        });
+        Ok(vec![aggregator_task, bridge_task])
     }
 
     fn start_proxy(
         &self,
         config: &ProxyRuntimeConfig,
         shutdown: watch::Receiver<bool>,
-    ) -> Result<Vec<JoinHandle<()>>, CliError> {
-        eprintln!(
-            "proxy integration is pending: listen={}, control={}, client_id={}",
-            config.listen, config.control_endpoint, config.client_id
-        );
+    ) -> Result<Vec<RuntimeTask>, CliError> {
+        let config = config.clone();
         Ok(vec![tokio::spawn(async move {
+            if *shutdown.borrow() {
+                return Ok(());
+            }
+
+            let mut sync = ConfigSyncConfig::new(
+                config.control_endpoint.to_string(),
+                config.client_id.clone(),
+            );
+            sync.cache_path = config.cache_path.clone();
+            let mut data_plane = DataPlaneConfig::new(sync);
+            data_plane.service_name = format!("roger-{}", config.client_id);
+            data_plane.static_listeners.push(StaticListenerConfig::new(
+                config.listener_id,
+                config.listen.to_string(),
+                ListenerProtocol::Http,
+            ));
+
+            let prepared = DataPlane::new(data_plane)
+                .bootstrap()
+                .await
+                .map_err(|error| CliError::Proxy(error.to_string()))?;
+            let handle = prepared
+                .spawn_background()
+                .map_err(|error| CliError::Proxy(error.to_string()))?;
             wait_for_shutdown(shutdown).await;
+            drop(handle);
+            Ok(())
         })])
     }
 }
@@ -219,12 +407,21 @@ pub enum CliError {
     /// Control-plane service failed.
     #[error(transparent)]
     Control(#[from] ControlError),
+    /// Provider aggregation failed.
+    #[error(transparent)]
+    Aggregator(#[from] AggregatorError),
     /// Socket binding or filesystem operation failed.
     #[error(transparent)]
     Io(#[from] std::io::Error),
     /// Background task failed.
     #[error("background task failed: {0}")]
     Task(#[from] tokio::task::JoinError),
+    /// Runtime configuration is invalid.
+    #[error("invalid runtime configuration: {0}")]
+    Configuration(String),
+    /// Pingora data plane failed.
+    #[error("data plane failed: {0}")]
+    Proxy(String),
 }
 
 /// Executes the selected process mode with injected integration hooks.
@@ -247,7 +444,7 @@ async fn run_control(
 ) -> Result<(), CliError> {
     let (snapshot_tx, snapshot_rx) = watch::channel(None);
     let hub = SyncHub::new(snapshot_rx);
-    let provider_tasks = hooks.start_providers(
+    let mut tasks = hooks.start_providers(
         &args.provider_config(),
         args.aggregator_config(),
         snapshot_tx,
@@ -267,10 +464,9 @@ async fn run_control(
             serve_admin(listener, hub, shutdown).await
         }
     });
-
-    let result = supervise(shutdown, vec![grpc, admin]).await;
-    stop_tasks(provider_tasks).await;
-    result
+    tasks.push(lift_control_task(grpc));
+    tasks.push(lift_control_task(admin));
+    supervise(shutdown, tasks).await
 }
 
 async fn run_proxy(
@@ -279,9 +475,7 @@ async fn run_proxy(
     hooks: Arc<dyn RuntimeHooks>,
 ) -> Result<(), CliError> {
     let tasks = hooks.start_proxy(&args.runtime_config(), shutdown.clone())?;
-    wait_for_shutdown(shutdown).await;
-    stop_tasks(tasks).await;
-    Ok(())
+    supervise(shutdown, tasks).await
 }
 
 async fn run_standalone(
@@ -293,7 +487,18 @@ async fn run_standalone(
         listen: ListenEndpoint::Unix(args.control_socket.clone()),
         admin_listen: args.admin_listen,
         file_providers: args.file_providers,
-        docker_providers: args.docker_providers,
+        cert_dir: args.cert_dir,
+        docker_provider: args.docker_provider,
+        docker_mode: args.docker_mode,
+        swarm_endpoint_mode: args.swarm_endpoint_mode,
+        docker_network: args.docker_network,
+        docker_bind_port_ip: args.docker_bind_port_ip,
+        fallback_node_ip: args.fallback_node_ip,
+        docker_http_listen: args
+            .docker_http_listen
+            .or_else(|| Some(args.listen.to_string())),
+        docker_https_listen: args.docker_https_listen,
+        docker_reconcile_seconds: args.docker_reconcile_seconds,
         debounce_ms: args.debounce_ms,
     };
     let proxy = ProxyArgs {
@@ -301,17 +506,20 @@ async fn run_standalone(
         listen: args.listen,
         admin_listen: None,
         client_id: "roger-standalone-proxy".to_owned(),
+        listener_id: "web".to_owned(),
+        cache_path: args.cache_path,
     };
 
     let (snapshot_tx, snapshot_rx) = watch::channel(None);
     let hub = SyncHub::new(snapshot_rx);
-    let provider_tasks = hooks.start_providers(
+    let mut tasks = hooks.start_providers(
         &control.provider_config(),
         control.aggregator_config(),
         snapshot_tx,
         shutdown.clone(),
     )?;
-    let proxy_tasks = hooks.start_proxy(&proxy.runtime_config(), shutdown.clone())?;
+    tasks.extend(hooks.start_proxy(&proxy.runtime_config(), shutdown.clone())?);
+
     let grpc = tokio::spawn({
         let endpoint = control.listen.to_string();
         let hub = hub.clone();
@@ -326,61 +534,116 @@ async fn run_standalone(
             serve_admin(listener, hub, shutdown).await
         }
     });
+    tasks.push(lift_control_task(grpc));
+    tasks.push(lift_control_task(admin));
+    supervise(shutdown, tasks).await
+}
 
-    let result = supervise(shutdown, vec![grpc, admin]).await;
-    stop_tasks(provider_tasks).await;
-    stop_tasks(proxy_tasks).await;
-    result
+fn lift_control_task(task: JoinHandle<Result<(), ControlError>>) -> RuntimeTask {
+    tokio::spawn(async move {
+        match task.await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) => Err(CliError::Control(error)),
+            Err(error) => Err(CliError::Task(error)),
+        }
+    })
 }
 
 async fn supervise(
     shutdown: watch::Receiver<bool>,
-    services: Vec<JoinHandle<Result<(), ControlError>>>,
+    tasks: Vec<RuntimeTask>,
 ) -> Result<(), CliError> {
-    if services.is_empty() {
+    let mut tasks_set = JoinSet::<Result<(), CliError>>::new();
+    for task in tasks {
+        tasks_set.spawn(async move { task.await.map_err(CliError::Task)? });
+    }
+    if tasks_set.is_empty() {
         wait_for_shutdown(shutdown).await;
         return Ok(());
     }
 
-    let mut tasks = JoinSet::<Result<(), CliError>>::new();
-    for task in services {
-        tasks.spawn(async move {
-            match task.await {
-                Ok(Ok(())) => Ok(()),
-                Ok(Err(error)) => Err(CliError::Control(error)),
-                Err(error) => Err(CliError::Task(error)),
-            }
-        });
-    }
-
-    let service = tokio::select! {
+    let completion = tokio::select! {
         _ = wait_for_shutdown(shutdown) => {
             let _ = tokio::time::timeout(Duration::from_secs(5), async {
-                while tasks.join_next().await.is_some() {}
+                while tasks_set.join_next().await.is_some() {}
             })
             .await;
-            tasks.abort_all();
+            tasks_set.abort_all();
             return Ok(());
         }
-        result = tasks.join_next() => result,
+        result = tasks_set.join_next() => result,
     };
-    tasks.abort_all();
-    match service {
+    tasks_set.abort_all();
+    match completion {
         Some(Ok(result)) => result,
         Some(Err(error)) => Err(CliError::Task(error)),
         None => Ok(()),
     }
 }
 
-async fn stop_tasks(mut tasks: Vec<JoinHandle<()>>) {
-    for mut task in tasks.drain(..) {
-        if tokio::time::timeout(Duration::from_secs(1), &mut task)
-            .await
-            .is_err()
-        {
-            task.abort();
+fn build_providers(config: &ProviderLaunchConfig) -> Result<Vec<ProviderRef>, CliError> {
+    let mut providers: Vec<ProviderRef> = Vec::new();
+
+    if config.file_paths.len() > 1 && config.certificate_dir.is_some() {
+        return Err(CliError::Configuration(
+            "--cert-dir currently requires at most one --file-provider".to_owned(),
+        ));
+    }
+
+    if config.file_paths.is_empty() {
+        if let Some(certificate_dir) = &config.certificate_dir {
+            let provider = FileProvider::new(FileProviderConfig {
+                provider_id: "file".to_owned(),
+                config_path: None,
+                certificate_dir: Some(certificate_dir.clone()),
+                debounce: config.provider_debounce,
+            })
+            .map_err(|error| CliError::Configuration(error.to_string()))?;
+            providers.push(Arc::new(provider));
+        }
+    } else {
+        for (index, path) in config.file_paths.iter().enumerate() {
+            let provider_id = if index == 0 {
+                "file".to_owned()
+            } else {
+                format!("file-{}", index + 1)
+            };
+            let provider = FileProvider::new(FileProviderConfig {
+                provider_id,
+                config_path: Some(path.clone()),
+                certificate_dir: (index == 0)
+                    .then(|| config.certificate_dir.clone())
+                    .flatten(),
+                debounce: config.provider_debounce,
+            })
+            .map_err(|error| CliError::Configuration(error.to_string()))?;
+            providers.push(Arc::new(provider));
         }
     }
+
+    if let Some(docker) = &config.docker {
+        let provider = DockerProvider::new(DockerProviderConfig {
+            provider_id: "docker".to_owned(),
+            mode: docker.mode,
+            swarm_endpoint_mode: docker.swarm_endpoint_mode,
+            network: docker.network.clone(),
+            use_bind_port_ip: docker.use_bind_port_ip,
+            fallback_node_ip: docker.fallback_node_ip,
+            http_listen: docker.http_listen.clone(),
+            https_listen: docker.https_listen.clone(),
+            reconcile_interval: docker.reconcile_interval,
+            ..DockerProviderConfig::default()
+        })
+        .map_err(|error| CliError::Configuration(error.to_string()))?;
+        providers.push(Arc::new(provider));
+    }
+
+    if providers.is_empty() {
+        return Err(CliError::Configuration(
+            "configure at least one --file-provider, --cert-dir, or --docker-provider".to_owned(),
+        ));
+    }
+    Ok(providers)
 }
 
 fn parse_control_endpoint(value: &str) -> Result<ListenEndpoint, String> {
@@ -394,7 +657,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_all_cli_modes_and_shared_uds_default() {
+    fn parses_all_cli_modes_and_provider_controls() {
         let cli = Cli::try_parse_from([
             "roger",
             "standalone",
@@ -404,6 +667,13 @@ mod tests {
             "127.0.0.1:18080",
             "--file-provider",
             "/etc/roger.yaml",
+            "--cert-dir",
+            "/etc/roger/certs",
+            "--docker-provider",
+            "--docker-mode",
+            "swarm",
+            "--fallback-node-ip",
+            "192.0.2.10",
         ])
         .expect("standalone CLI");
         match cli.command {
@@ -414,6 +684,13 @@ mod tests {
                     "127.0.0.1:18080".parse().expect("socket address")
                 );
                 assert_eq!(args.file_providers.len(), 1);
+                assert_eq!(args.cert_dir, Some(PathBuf::from("/etc/roger/certs")));
+                assert!(args.docker_provider);
+                assert!(matches!(args.docker_mode, DockerModeArg::Swarm));
+                assert_eq!(
+                    args.fallback_node_ip,
+                    Some("192.0.2.10".parse().expect("IP address"))
+                );
             }
             _ => panic!("expected standalone command"),
         }
@@ -424,7 +701,6 @@ mod tests {
             "--listen",
             "unix:///tmp/control.sock",
             "--docker-provider",
-            "unix:///var/run/docker.sock",
         ])
         .expect("control CLI");
         assert!(matches!(cli.command, Command::Control(_)));
@@ -434,9 +710,19 @@ mod tests {
             "proxy",
             "--control-endpoint",
             "tcp://127.0.0.1:50051",
+            "--cache-path",
+            "/tmp/roger-cache.json",
         ])
         .expect("proxy CLI");
-        assert!(matches!(cli.command, Command::Proxy(_)));
+        match cli.command {
+            Command::Proxy(args) => {
+                assert_eq!(
+                    args.cache_path,
+                    Some(PathBuf::from("/tmp/roger-cache.json"))
+                );
+            }
+            _ => panic!("expected proxy command"),
+        }
     }
 
     #[tokio::test]
@@ -445,7 +731,7 @@ mod tests {
         let (_shutdown_tx, shutdown_rx) = watch::channel(true);
         tokio::time::timeout(
             Duration::from_secs(1),
-            run(cli, shutdown_rx, Arc::new(PlaceholderRuntimeHooks)),
+            run(cli, shutdown_rx, Arc::new(IntegratedRuntimeHooks)),
         )
         .await
         .expect("graceful shutdown deadline")

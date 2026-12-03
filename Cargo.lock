@@ -1958,9 +1958,12 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "roger-control",
+ "roger-ir",
  "roger-provider-docker",
  "roger-provider-file",
  "roger-proxy",
+ "serde_json",
+ "tempfile",
  "thiserror",
  "tokio",
 ]

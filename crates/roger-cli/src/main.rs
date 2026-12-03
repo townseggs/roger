@@ -1,7 +1,7 @@
 use std::{process::ExitCode, sync::Arc};
 
 use clap::Parser;
-use roger_cli::{Cli, PlaceholderRuntimeHooks, run};
+use roger_cli::{Cli, IntegratedRuntimeHooks, run};
 use tokio::sync::watch;
 
 #[tokio::main]
@@ -15,7 +15,7 @@ async fn main() -> ExitCode {
         let _ = shutdown_tx.send(true);
     });
 
-    match run(cli, shutdown_rx, Arc::new(PlaceholderRuntimeHooks)).await {
+    match run(cli, shutdown_rx, Arc::new(IntegratedRuntimeHooks)).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("roger: {error}");

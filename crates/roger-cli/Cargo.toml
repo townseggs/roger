@@ -13,11 +13,16 @@ path = "src/main.rs"
 [dependencies]
 clap = { version = "4.5", features = ["derive"] }
 roger-control.workspace = true
+roger-ir.workspace = true
 roger-provider-docker.workspace = true
 roger-provider-file.workspace = true
 roger-proxy.workspace = true
 thiserror.workspace = true
 tokio = { version = "1.54.1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+
+[dev-dependencies]
+serde_json.workspace = true
+tempfile = "3.27.0"
 
 [lints]
 workspace = true
