@@ -91,10 +91,16 @@ pub struct CompiledSnapshot {
 }
 
 impl CompiledSnapshot {
-    /// Creates a snapshot and computes its content hash.
+    /// Creates a snapshot and computes a hash over configuration content.
+    ///
+    /// Provider-generated version strings are deliberately excluded so a
+    /// periodic reconciliation with unchanged resources does not trigger a
+    /// data-plane reload.
     pub fn new(ir: roger_ir::CompiledIR) -> Self {
+        let mut content_only = ir.clone();
+        content_only.version.clear();
         Self {
-            hash: compute_hash(&ir),
+            hash: compute_hash(&content_only),
             ir,
             created_at_unix_ms: unix_time_ms(),
         }
@@ -299,15 +305,6 @@ fn spawn_provider(
 ) {
     tokio::spawn(async move {
         let provider_id = provider.id().to_owned();
-        match provider.load().await {
-            Ok(update) => {
-                let _ = events.send((provider_id.clone(), update)).await;
-            }
-            Err(error) => {
-                warn!(%provider_id, %error, "initial provider load failed");
-            }
-        }
-
         let (updates_tx, mut updates_rx) = mpsc::channel::<ProviderUpdate>(16);
         let forward_events = events.clone();
         let forward_provider_id = provider_id.clone();
@@ -385,6 +382,9 @@ mod tests {
             tx: mpsc::Sender<ProviderUpdate>,
             mut shutdown: watch::Receiver<bool>,
         ) -> Result<(), Self::Error> {
+            if *shutdown.borrow() || tx.send(self.initial.clone()).await.is_err() {
+                return Ok(());
+            }
             for (delay, update) in &self.updates {
                 tokio::select! {
                     _ = sleep(*delay) => {}
@@ -517,7 +517,7 @@ mod tests {
     async fn skips_publish_when_hash_is_unchanged() {
         let provider = mock(vec![(
             Duration::from_millis(30),
-            provider_update("1", true),
+            provider_update("2", true),
         )]);
         let aggregator = Aggregator::new(
             vec![provider],
@@ -550,5 +550,19 @@ mod tests {
         task.await
             .expect("aggregator task")
             .expect("aggregator result");
+    }
+
+    #[test]
+    fn content_hash_ignores_provider_version() {
+        let first = CompiledSnapshot::new(roger_ir::CompiledIR {
+            version: "file-100".to_owned(),
+            ..roger_ir::CompiledIR::default()
+        });
+        let second = CompiledSnapshot::new(roger_ir::CompiledIR {
+            version: "file-200".to_owned(),
+            ..roger_ir::CompiledIR::default()
+        });
+
+        assert_eq!(first.hash, second.hash);
     }
 }

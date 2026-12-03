@@ -161,6 +161,9 @@ impl SyncHub {
             });
         client.acknowledged_hash = Some(snapshot_hash);
         client.last_ack_unix_ms = Some(now);
+        client.nack_hash = None;
+        client.nack_error_message = None;
+        client.last_nack_unix_ms = None;
         client.last_seen_unix_ms = now;
     }
 
@@ -265,10 +268,6 @@ impl proto::config_sync_server::ConfigSync for SyncHub {
                                             nack.error_message,
                                         )
                                         .await;
-                                        known_hash = None;
-                                        if !hub.send_latest(&response_tx, &mut known_hash).await {
-                                            break;
-                                        }
                                     }
                                     Some(sync_request::Payload::Nack(_)) => {}
                                     None => {}
@@ -325,7 +324,7 @@ fn unix_time_ms() -> u64 {
 mod tests {
     use std::time::Duration;
 
-    use roger_ir::CompiledIR;
+    use roger_ir::{CompiledIR, Metadata};
     use roger_proto::{
         ConfigSyncClient, ConfigSyncServer, Nack, SyncRequest, SyncResponse,
         proto::{sync_request, sync_response},
@@ -341,6 +340,10 @@ mod tests {
     fn snapshot(version: &str) -> Arc<CompiledSnapshot> {
         Arc::new(CompiledSnapshot::new(CompiledIR {
             version: version.to_owned(),
+            metadata: Metadata {
+                name: version.to_owned(),
+                ..Metadata::default()
+            },
             ..CompiledIR::default()
         }))
     }
@@ -460,12 +463,45 @@ mod tests {
         })
         .await;
 
+        assert!(
+            timeout(Duration::from_millis(100), responses.message())
+                .await
+                .is_err(),
+            "Nack must not immediately resend the rejected snapshot"
+        );
+
+        request_tx
+            .send(SyncRequest {
+                payload: Some(sync_request::Payload::SnapshotRequest(
+                    proto::SnapshotRequest {
+                        known_hash: Some(next.hash.clone()),
+                    },
+                )),
+            })
+            .await
+            .expect("request snapshot retry");
         let retry = timeout(Duration::from_secs(1), responses.message())
             .await
-            .expect("retry snapshot deadline")
-            .expect("retry snapshot response")
-            .expect("retry snapshot message");
+            .expect("forced snapshot deadline")
+            .expect("forced snapshot response")
+            .expect("forced snapshot message");
         assert_eq!(received_snapshot(retry).hash, next.hash);
+
+        request_tx
+            .send(SyncRequest {
+                payload: Some(sync_request::Payload::Ack(proto::Ack {
+                    snapshot_hash: next.hash.clone(),
+                })),
+            })
+            .await
+            .expect("send recovering ack");
+        wait_for_status(&hub, |client| {
+            client.acknowledged_hash.as_deref() == Some(next.hash.as_str())
+                && client.nack_hash.is_none()
+                && client.nack_error_message.is_none()
+                && client.last_nack_unix_ms.is_none()
+        })
+        .await;
 
         drop(request_tx);
         shutdown_tx.send(true).expect("stop test server");
