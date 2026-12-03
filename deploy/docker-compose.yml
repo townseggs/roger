@@ -1,0 +1,50 @@
+services:
+  roger-control:
+    build:
+      context: ..
+      target: control
+    command:
+      - control
+      - --listen
+      - unix:///var/run/roger/control.sock
+      - --admin-listen
+      - 0.0.0.0:9090
+      - --docker-provider
+      - --docker-http-listen
+      - 0.0.0.0:8080
+      - --docker-https-listen
+      - 0.0.0.0:8443
+    ports:
+      - "9090:9090"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - roger-runtime:/var/run/roger
+
+  roger-proxy:
+    build:
+      context: ..
+      target: proxy
+    command:
+      - proxy
+      - --control-endpoint
+      - unix:///var/run/roger/control.sock
+      - --listen
+      - 0.0.0.0:8080
+      - --https-listen
+      - 0.0.0.0:8443
+      - --client-id
+      - compose-proxy
+      - --cache-path
+      - /var/lib/roger/cache.json
+    depends_on:
+      - roger-control
+    ports:
+      - "8080:8080"
+      - "8443:8443"
+    volumes:
+      - roger-runtime:/var/run/roger
+      - roger-cache:/var/lib/roger
+
+volumes:
+  roger-runtime:
+  roger-cache:

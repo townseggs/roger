@@ -9,10 +9,12 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     println!("cargo:rerun-if-changed={}", sync_proto.display());
     println!("cargo:rerun-if-changed={}", proto_root.display());
+    println!("cargo:rerun-if-env-changed=CARGO_FEATURE_CLIENT");
+    println!("cargo:rerun-if-env-changed=CARGO_FEATURE_SERVER");
 
     tonic_build::configure()
-        .build_client(true)
-        .build_server(true)
+        .build_client(std::env::var_os("CARGO_FEATURE_CLIENT").is_some())
+        .build_server(std::env::var_os("CARGO_FEATURE_SERVER").is_some())
         .compile_protos(&[sync_proto], &[proto_root])?;
 
     Ok(())
