@@ -22,7 +22,7 @@ async-trait = "0.1.92"
 prost = "0.13.5"
 roger-control = { path = "crates/roger-control" }
 roger-ir = { path = "crates/roger-ir" }
-roger-proto = { path = "crates/roger-proto" }
+roger-proto = { path = "crates/roger-proto", default-features = false }
 roger-provider-docker = { path = "crates/roger-provider-docker" }
 roger-provider-file = { path = "crates/roger-provider-file" }
 roger-proxy = { path = "crates/roger-proxy" }
