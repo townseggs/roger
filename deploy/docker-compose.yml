@@ -16,6 +16,9 @@ services:
       - 0.0.0.0:8443
     ports:
       - "9090:9090"
+    # Set DOCKER_GID to the host socket group, e.g. stat -c '%g' /var/run/docker.sock.
+    group_add:
+      - "${DOCKER_GID:-999}"
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
       - roger-runtime:/var/run/roger

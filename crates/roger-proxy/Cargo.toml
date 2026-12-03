@@ -15,6 +15,7 @@ http = "1.4.0"
 hyper-util = { version = "0.1.21", features = ["tokio"] }
 log = "0.4.29"
 matchit = "0.8.4"
+openssl = { version = "0.10.82", features = ["vendored"], optional = true }
 # Pingora LRU uses a wildcard parking_lot range; pin the Rust-1.85-compatible
 # release so resolution cannot select the Rust-1.95 MSRV line.
 parking_lot = "=0.12.5"
@@ -29,6 +30,11 @@ tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "rt-mu
 tokio-stream = { version = "0.1.17", features = ["net"] }
 tonic = { workspace = true, features = ["channel", "codegen", "prost"] }
 tower = { version = "0.5.3", features = ["util"] }
+
+[features]
+default = []
+# Pingora 0.9 currently vendors OpenSSL itself; keep the image contract explicit.
+vendored-openssl = ["dep:openssl"]
 
 [dev-dependencies]
 openssl = "0.10.82"
