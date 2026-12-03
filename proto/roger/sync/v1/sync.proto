@@ -1,0 +1,199 @@
+syntax = "proto3";
+
+package roger.sync.v1;
+
+// Configuration synchronization between the control plane and data plane.
+service ConfigSync {
+  // Opens a bidirectional stream. The client sends its known hash and
+  // acknowledgements; the server pushes snapshots when the hash changes.
+  rpc StreamConfig(stream SyncRequest) returns (stream SyncResponse);
+}
+
+message SyncRequest {
+  oneof payload {
+    Hello hello = 1;
+    Ack ack = 2;
+    SnapshotRequest snapshot_request = 3;
+  }
+}
+
+message Hello {
+  string client_id = 1;
+  optional string known_hash = 2;
+  optional string known_version = 3;
+}
+
+message Ack {
+  string snapshot_hash = 1;
+}
+
+message SnapshotRequest {
+  optional string known_hash = 1;
+}
+
+message SyncResponse {
+  oneof payload {
+    Snapshot snapshot = 1;
+    SyncError error = 2;
+  }
+}
+
+message Snapshot {
+  string version = 1;
+  string hash = 2;
+  int64 created_at_unix_ms = 3;
+  CompiledIR ir = 4;
+}
+
+message SyncError {
+  enum Code {
+    CODE_UNSPECIFIED = 0;
+    CODE_INVALID_REQUEST = 1;
+    CODE_UNAVAILABLE = 2;
+    CODE_REJECTED = 3;
+  }
+
+  Code code = 1;
+  string message = 2;
+  bool retryable = 3;
+}
+
+// Layer 6: fully compiled configuration.
+message CompiledIR {
+  string version = 1;
+  repeated Listener listeners = 2;
+  repeated Cluster clusters = 3;
+  repeated Filter filters = 4;
+  map<string, TlsBundle> tls_bundles = 5;
+  map<string, bytes> secrets = 6;
+  Metadata metadata = 7;
+}
+
+// Layer 5: listener and route-table boundary.
+message Listener {
+  string id = 1;
+  string address = 2;
+  ListenerProtocol protocol = 3;
+  optional string tls_bundle_id = 4;
+  repeated Route routes = 5;
+  Metadata metadata = 6;
+}
+
+enum ListenerProtocol {
+  LISTENER_PROTOCOL_UNSPECIFIED = 0;
+  LISTENER_PROTOCOL_HTTP = 1;
+  LISTENER_PROTOCOL_HTTPS = 2;
+  LISTENER_PROTOCOL_TCP = 3;
+  LISTENER_PROTOCOL_TCP_TLS = 4;
+}
+
+// Layer 4: route and filter chain.
+message Route {
+  string id = 1;
+  MatchAST match_ast = 2;
+  RouteAction action = 3;
+  repeated string filter_ids = 4;
+  Metadata metadata = 5;
+}
+
+// Layer 3: composable request match tree.
+message MatchAST {
+  enum Kind {
+    KIND_UNSPECIFIED = 0;
+    KIND_ANY = 1;
+    KIND_HOST = 2;
+    KIND_PATH_EXACT = 3;
+    KIND_PATH_PREFIX = 4;
+    KIND_METHOD = 5;
+    KIND_HEADER = 6;
+    KIND_QUERY = 7;
+    KIND_AND = 8;
+    KIND_OR = 9;
+    KIND_NOT = 10;
+  }
+
+  Kind kind = 1;
+  optional string value = 2;
+  optional string name = 3;
+  repeated MatchAST expressions = 4;
+  optional MatchAST expression = 5;
+}
+
+// Layer 3: terminal route action.
+message RouteAction {
+  enum Kind {
+    KIND_UNSPECIFIED = 0;
+    KIND_FORWARD = 1;
+    KIND_REDIRECT = 2;
+    KIND_DIRECT_RESPONSE = 3;
+  }
+
+  Kind kind = 1;
+  optional string cluster_id = 2;
+  optional string rewrite_path = 3;
+  optional uint32 status_code = 4;
+  optional string location = 5;
+  map<string, string> headers = 6;
+  optional bytes body = 7;
+}
+
+// Layer 2: upstream resource.
+message Cluster {
+  string id = 1;
+  repeated Endpoint endpoints = 2;
+  ClusterProtocol protocol = 3;
+  LoadBalancingPolicy load_balancing = 4;
+  optional uint64 connect_timeout_ms = 5;
+  Metadata metadata = 6;
+}
+
+message Endpoint {
+  string address = 1;
+  uint32 weight = 2;
+}
+
+enum ClusterProtocol {
+  CLUSTER_PROTOCOL_UNSPECIFIED = 0;
+  CLUSTER_PROTOCOL_HTTP1 = 1;
+  CLUSTER_PROTOCOL_HTTP2 = 2;
+  CLUSTER_PROTOCOL_GRPC = 3;
+  CLUSTER_PROTOCOL_TCP = 4;
+}
+
+enum LoadBalancingPolicy {
+  LOAD_BALANCING_POLICY_UNSPECIFIED = 0;
+  LOAD_BALANCING_POLICY_ROUND_ROBIN = 1;
+  LOAD_BALANCING_POLICY_LEAST_CONNECTIONS = 2;
+  LOAD_BALANCING_POLICY_RANDOM = 3;
+}
+
+// Layer 2: reusable request-processing extension.
+message Filter {
+  string id = 1;
+  string kind = 2;
+  FailureMode failure_mode = 3;
+  map<string, string> config = 4;
+  Metadata metadata = 5;
+}
+
+enum FailureMode {
+  FAILURE_MODE_UNSPECIFIED = 0;
+  FAILURE_MODE_REJECT = 1;
+  FAILURE_MODE_BYPASS = 2;
+}
+
+// Layer 1: security material.
+message TlsBundle {
+  bytes certificate_chain = 1;
+  bytes private_key = 2;
+  optional bytes ca_bundle = 3;
+}
+
+// Layer 0: resource metadata shared by all layers.
+message Metadata {
+  string name = 1;
+  optional string generation = 2;
+  optional string source = 3;
+  map<string, string> labels = 4;
+  map<string, string> annotations = 5;
+}

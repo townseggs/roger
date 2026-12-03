@@ -1,0 +1,38 @@
+[workspace]
+members = [
+    "crates/roger-ir",
+    "crates/roger-proto",
+    "crates/roger-provider-docker",
+    "crates/roger-provider-file",
+    "crates/roger-proxy",
+    "crates/roger-control",
+    "crates/roger-cli",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "Apache-2.0"
+repository = "https://github.com/townseggs/roger"
+
+[workspace.dependencies]
+async-trait = "0.1.92"
+prost = "0.13.5"
+roger-control = { path = "crates/roger-control" }
+roger-ir = { path = "crates/roger-ir" }
+roger-proto = { path = "crates/roger-proto" }
+roger-provider-docker = { path = "crates/roger-provider-docker" }
+roger-provider-file = { path = "crates/roger-provider-file" }
+roger-proxy = { path = "crates/roger-proxy" }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sha2 = "0.10.9"
+thiserror = "2.0.21"
+tonic = "0.13.1"
+tonic-build = "0.13.1"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
