@@ -327,6 +327,7 @@ mod tests {
     use roger_ir::{CompiledIR, Metadata};
     use roger_proto::{
         ConfigSyncClient, ConfigSyncServer, Nack, SyncRequest, SyncResponse,
+        compiled_ir_from_proto, compute_hash,
         proto::{sync_request, sync_response},
     };
     use tokio::net::TcpListener;
@@ -420,7 +421,14 @@ mod tests {
         let first = received_snapshot(first);
         assert_eq!(first.version, "v1");
         assert_eq!(first.hash, initial.hash);
-        assert_eq!(first.ir.expect("snapshot IR").version, "v1");
+        let first_ir = compiled_ir_from_proto(first.ir.expect("snapshot IR"))
+            .expect("snapshot IR must validate");
+        assert_eq!(first_ir.version, "v1");
+        assert_eq!(
+            first.hash,
+            compute_hash(&first_ir),
+            "wire hash must match the proxy/client verification algorithm"
+        );
 
         request_tx
             .send(SyncRequest {

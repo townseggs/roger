@@ -84,8 +84,10 @@ impl Default for AggregatorConfig {
 pub struct CompiledSnapshot {
     /// Compiled and validated IR.
     pub ir: roger_ir::CompiledIR,
-    /// SHA-256 hash of the compiled IR.
+    /// SHA-256 hash used by the wire protocol and client verification.
     pub hash: String,
+    /// Version-independent content hash used only for Aggregator deduplication.
+    pub content_hash: String,
     /// Wall-clock creation time in Unix milliseconds.
     pub created_at_unix_ms: u64,
 }
@@ -100,7 +102,8 @@ impl CompiledSnapshot {
         let mut content_only = ir.clone();
         content_only.version.clear();
         Self {
-            hash: compute_hash(&content_only),
+            hash: compute_hash(&ir),
+            content_hash: compute_hash(&content_only),
             ir,
             created_at_unix_ms: unix_time_ms(),
         }
@@ -274,11 +277,11 @@ fn publish_merged(
     if output
         .borrow()
         .as_ref()
-        .is_some_and(|current| current.hash == snapshot.hash)
+        .is_some_and(|current| current.content_hash == snapshot.content_hash)
     {
         debug!(
-            hash = snapshot.hash,
-            "compiled hash unchanged; skipping publish"
+            content_hash = snapshot.content_hash,
+            "compiled content unchanged; skipping publish"
         );
         return;
     }
@@ -286,6 +289,7 @@ fn publish_merged(
     debug!(
         version = snapshot.ir.version,
         hash = snapshot.hash,
+        content_hash = snapshot.content_hash,
         "publishing compiled snapshot"
     );
     let _ = output.send(Some(Arc::new(snapshot)));
@@ -563,6 +567,7 @@ mod tests {
             ..roger_ir::CompiledIR::default()
         });
 
-        assert_eq!(first.hash, second.hash);
+        assert_eq!(first.content_hash, second.content_hash);
+        assert_ne!(first.hash, second.hash);
     }
 }
