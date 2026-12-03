@@ -7,8 +7,32 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+arc-swap = "1.7.1"
+async-trait.workspace = true
+bytes = "1.12.1"
+futures-util = "0.3.31"
+http = "1.4.0"
+hyper-util = { version = "0.1.21", features = ["tokio"] }
+log = "0.4.29"
+matchit = "0.8.4"
+# Pingora LRU uses a wildcard parking_lot range; pin the Rust-1.85-compatible
+# release so resolution cannot select the Rust-1.95 MSRV line.
+parking_lot = "=0.12.5"
+percent-encoding = "2.3.2"
+pingora = { version = "0.9.1", default-features = false, features = ["lb", "openssl"] }
 roger-ir.workspace = true
 roger-proto.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "time"] }
+tokio-stream = { version = "0.1.17", features = ["net"] }
+tonic.workspace = true
+tower = { version = "0.5.3", features = ["util"] }
+
+[dev-dependencies]
+openssl = "0.10.82"
+tempfile = "3.24.0"
 
 [lints]
 workspace = true
