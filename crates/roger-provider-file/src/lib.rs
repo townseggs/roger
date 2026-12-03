@@ -27,8 +27,8 @@ use tracing::{error, warn};
 pub struct FileProviderConfig {
     /// Provider identity emitted in partial IR.
     pub provider_id: String,
-    /// Structured YAML configuration file.
-    pub config_path: PathBuf,
+    /// Optional structured YAML configuration file.
+    pub config_path: Option<PathBuf>,
     /// Optional directory containing PEM certificates and private keys.
     pub certificate_dir: Option<PathBuf>,
     /// Time without further filesystem events before reloading.
@@ -40,8 +40,18 @@ impl FileProviderConfig {
     pub fn new(config_path: impl Into<PathBuf>) -> Self {
         Self {
             provider_id: "file".to_owned(),
-            config_path: config_path.into(),
+            config_path: Some(config_path.into()),
             certificate_dir: None,
+            debounce: Duration::from_millis(200),
+        }
+    }
+
+    /// Creates a provider that watches only a PEM certificate directory.
+    pub fn certificate_only(certificate_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            provider_id: "file".to_owned(),
+            config_path: None,
+            certificate_dir: Some(certificate_dir.into()),
             debounce: Duration::from_millis(200),
         }
     }
@@ -107,6 +117,11 @@ impl FileProvider {
                 "debounce must be greater than zero".to_owned(),
             ));
         }
+        if config.config_path.is_none() && config.certificate_dir.is_none() {
+            return Err(FileError::InvalidConfiguration(
+                "config_path or certificate_dir must be configured".to_owned(),
+            ));
+        }
         Ok(Self { config })
     }
 
@@ -129,16 +144,18 @@ impl ConfigProvider for FileProvider {
     }
 
     async fn load(&self) -> Result<ProviderUpdate, Self::Error> {
-        let contents =
-            fs::read_to_string(&self.config.config_path).map_err(|source| FileError::Io {
-                path: self.config.config_path.clone(),
+        let document = if let Some(config_path) = &self.config.config_path {
+            let contents = fs::read_to_string(config_path).map_err(|source| FileError::Io {
+                path: config_path.clone(),
                 source,
             })?;
-        let document =
             serde_yaml::from_str::<FileDocument>(&contents).map_err(|source| FileError::Yaml {
-                path: self.config.config_path.clone(),
+                path: config_path.clone(),
                 source,
-            })?;
+            })?
+        } else {
+            FileDocument::default()
+        };
         let tls_bundles = self.load_tls_bundles(document.tls_bundles)?;
         let source = document
             .source
@@ -171,6 +188,9 @@ impl ConfigProvider for FileProvider {
         tx: mpsc::Sender<ProviderUpdate>,
         mut shutdown: watch::Receiver<bool>,
     ) -> Result<(), Self::Error> {
+        if *shutdown.borrow() {
+            return Ok(());
+        }
         match self.reload().await {
             Ok(update) => {
                 if tx.send(update).await.is_err() {
@@ -191,15 +211,19 @@ impl ConfigProvider for FileProvider {
             watcher.watch(&directory, RecursiveMode::NonRecursive)?;
         }
 
-        let Some(first_event) = event_rx.recv().await else {
-            return Err(FileError::WatcherClosed);
+        let Some(first_event) = next_event_or_shutdown(&mut event_rx, &mut shutdown).await? else {
+            return Ok(());
         };
         log_watcher_result(first_event);
         loop {
             let mut deadline = tokio::time::Instant::now() + self.config.debounce;
             loop {
                 tokio::select! {
-                    _ = shutdown.changed() => return Ok(()),
+                    changed = shutdown.changed() => {
+                        if changed.is_err() || *shutdown.borrow() {
+                            return Ok(());
+                        }
+                    }
                     result = event_rx.recv() => {
                         let Some(result) = result else {
                             return Err(FileError::WatcherClosed);
@@ -220,8 +244,9 @@ impl ConfigProvider for FileProvider {
                 Err(error) => error!(%error, "file configuration reload failed"),
             }
 
-            let Some(next_event) = event_rx.recv().await else {
-                return Err(FileError::WatcherClosed);
+            let Some(next_event) = next_event_or_shutdown(&mut event_rx, &mut shutdown).await?
+            else {
+                return Ok(());
             };
             log_watcher_result(next_event);
         }
@@ -231,13 +256,13 @@ impl ConfigProvider for FileProvider {
 impl FileProvider {
     fn watched_directories(&self) -> BTreeSet<PathBuf> {
         let mut directories = BTreeSet::new();
-        let config_parent = self
-            .config
-            .config_path
-            .parent()
-            .filter(|path| !path.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        directories.insert(config_parent.to_path_buf());
+        if let Some(config_path) = &self.config.config_path {
+            let config_parent = config_path
+                .parent()
+                .filter(|path| !path.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            directories.insert(config_parent.to_path_buf());
+        }
         if let Some(directory) = &self.config.certificate_dir {
             directories.insert(directory.clone());
         }
@@ -444,6 +469,24 @@ fn snapshot_version() -> String {
     format!("file-{nanos}")
 }
 
+async fn next_event_or_shutdown(
+    event_rx: &mut mpsc::UnboundedReceiver<Result<notify::Event, notify::Error>>,
+    shutdown: &mut watch::Receiver<bool>,
+) -> Result<Option<Result<notify::Event, notify::Error>>, FileError> {
+    loop {
+        tokio::select! {
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    return Ok(None);
+                }
+            }
+            result = event_rx.recv() => {
+                return result.map(Some).ok_or(FileError::WatcherClosed);
+            }
+        }
+    }
+}
+
 fn log_watcher_result(result: Result<notify::Event, notify::Error>) {
     match result {
         Ok(_) => {}
@@ -618,6 +661,57 @@ tls_bundles:
         assert!(!task.is_finished());
         shutdown_tx.send(true).unwrap();
         timeout_watch(task).await;
+    }
+
+    #[tokio::test]
+    async fn certificate_only_provider_loads_and_watch_shuts_down_while_idle() {
+        let temp = tempdir().unwrap();
+        let certificate_dir = temp.path().join("certs");
+        fs::create_dir(&certificate_dir).unwrap();
+        write_certificate(
+            &certificate_dir,
+            "-----BEGIN CERTIFICATE-----\nCERT\n-----END CERTIFICATE-----",
+            "-----BEGIN PRIVATE KEY-----\nKEY\n-----END PRIVATE KEY-----",
+        );
+        let provider = FileProvider::new(FileProviderConfig {
+            debounce: Duration::from_millis(30),
+            ..FileProviderConfig::certificate_only(&certificate_dir)
+        })
+        .unwrap();
+
+        let update = provider.load().await.unwrap();
+        assert!(update.partial_ir.listeners.is_empty());
+        assert!(
+            update
+                .partial_ir
+                .tls_bundles
+                .contains_key("api.example.com")
+        );
+
+        let (tx, mut rx) = mpsc::channel(8);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let task = tokio::spawn(async move { provider.watch(tx, shutdown_rx).await });
+        tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!task.is_finished());
+        shutdown_tx.send(true).unwrap();
+        timeout_watch(task).await;
+    }
+
+    #[test]
+    fn provider_requires_at_least_one_input_source() {
+        assert!(matches!(
+            FileProvider::new(FileProviderConfig {
+                provider_id: "file".to_owned(),
+                config_path: None,
+                certificate_dir: None,
+                debounce: Duration::from_millis(10),
+            }),
+            Err(FileError::InvalidConfiguration(_))
+        ));
     }
 
     async fn timeout_watch(task: tokio::task::JoinHandle<Result<(), FileError>>) {

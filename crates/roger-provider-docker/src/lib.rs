@@ -176,7 +176,14 @@ impl DockerProvider {
             };
             let labels = container.labels.clone();
             if let Some(address) = standalone_endpoint(&container, &self.config, &labels) {
-                let weight = label_weight(&labels);
+                let Some(weight) = label_weight(&labels) else {
+                    warn!(
+                        container = %container.name,
+                        value = ?labels.get("roger.weight"),
+                        "invalid roger.weight; ignoring Docker container"
+                    );
+                    continue;
+                };
                 workloads.push(DiscoveredWorkload {
                     name: container.name,
                     labels,

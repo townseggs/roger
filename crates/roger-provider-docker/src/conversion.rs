@@ -295,10 +295,14 @@ pub(crate) fn swarm_endpoints(
     let Some(port) = label_port(labels) else {
         return Vec::new();
     };
-    let weight = label_weight(labels);
-    if weight == 0 {
+    let Some(weight) = label_weight(labels) else {
+        warn!(
+            service = %service.name,
+            value = ?labels.get("roger.weight"),
+            "invalid roger.weight; ignoring Swarm service"
+        );
         return Vec::new();
-    }
+    };
 
     let selected = selected_network(
         labels,
@@ -624,12 +628,11 @@ fn label_port(labels: &BTreeMap<String, String>) -> Option<u16> {
     }
 }
 
-pub(crate) fn label_weight(labels: &BTreeMap<String, String>) -> u32 {
-    labels
-        .get("roger.weight")
-        .and_then(|value| value.parse().ok())
-        .filter(|weight| *weight > 0)
-        .unwrap_or(1)
+pub(crate) fn label_weight(labels: &BTreeMap<String, String>) -> Option<u32> {
+    match labels.get("roger.weight") {
+        Some(value) => value.parse().ok().filter(|weight| *weight > 0),
+        None => Some(1),
+    }
 }
 
 fn source_metadata(provider_id: &str, name: &str) -> Metadata {
@@ -1054,5 +1057,16 @@ mod tests {
         );
         assert!(partial.listeners.is_empty());
         assert!(partial.clusters.is_empty());
+    }
+
+    #[test]
+    fn invalid_weights_are_rejected_before_ir_generation() {
+        assert_eq!(label_weight(&labels(&[("roger.weight", "0")])), None);
+        assert_eq!(
+            label_weight(&labels(&[("roger.weight", "not-a-number")])),
+            None
+        );
+        assert_eq!(label_weight(&labels(&[])), Some(1));
+        assert_eq!(label_weight(&labels(&[("roger.weight", "12")])), Some(12));
     }
 }
