@@ -7,8 +7,21 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+async-trait.workspace = true
+axum = "0.8.9"
 roger-ir.workspace = true
 roger-proto.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tokio = { version = "1.54.1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio-stream = { version = "0.1.19", features = ["net", "sync"] }
+tonic.workspace = true
+tracing = "0.1.44"
+
+[dev-dependencies]
+http-body-util = "0.1.5"
+serde_json.workspace = true
+tower = { version = "0.5.3", features = ["util"] }
 
 [lints]
 workspace = true
