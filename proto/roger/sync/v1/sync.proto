@@ -14,6 +14,7 @@ message SyncRequest {
     Hello hello = 1;
     Ack ack = 2;
     SnapshotRequest snapshot_request = 3;
+    Nack nack = 4;
   }
 }
 
@@ -25,6 +26,11 @@ message Hello {
 
 message Ack {
   string snapshot_hash = 1;
+}
+
+message Nack {
+  string snapshot_hash = 1;
+  string error_message = 2;
 }
 
 message SnapshotRequest {
@@ -74,7 +80,7 @@ message Listener {
   string id = 1;
   string address = 2;
   ListenerProtocol protocol = 3;
-  optional string tls_bundle_id = 4;
+  repeated string tls_bundle_ids = 4;
   repeated Route routes = 5;
   Metadata metadata = 6;
 }
@@ -187,6 +193,8 @@ message TlsBundle {
   bytes certificate_chain = 1;
   bytes private_key = 2;
   optional bytes ca_bundle = 3;
+  repeated string domains = 4;
+  bool is_default = 5;
 }
 
 // Layer 0: resource metadata shared by all layers.

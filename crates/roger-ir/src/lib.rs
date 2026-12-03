@@ -12,6 +12,7 @@ use std::{
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use tokio::sync::{mpsc, watch};
 
 /// Labels and annotations attached to an IR resource.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -96,6 +97,14 @@ pub struct TlsBundle {
     /// Optional PEM-encoded client CA bundle.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ca_bundle: Option<SecretBytes>,
+    /// Exact or wildcard domains served by this bundle.
+    ///
+    /// Wildcards must use the `*.example.com` form.
+    #[serde(default)]
+    pub domains: Vec<String>,
+    /// Whether this bundle is the fallback when SNI is absent or unmatched.
+    #[serde(default)]
+    pub is_default: bool,
 }
 
 /// Protocol accepted by a listener.
@@ -320,9 +329,12 @@ pub struct Listener {
     /// Accepted wire protocol.
     #[serde(default)]
     pub protocol: ListenerProtocol,
-    /// Optional TLS bundle ID.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tls_bundle_id: Option<String>,
+    /// TLS bundle IDs available to this listener.
+    ///
+    /// An empty list on a TLS listener selects from all TLS bundles in the
+    /// compiled IR by SNI.
+    #[serde(default)]
+    pub tls_bundle_ids: Vec<String>,
     /// Routes evaluated in order.
     #[serde(default)]
     pub routes: Vec<Route>,
@@ -386,26 +398,30 @@ pub struct CompiledIR {
 /// A stable, serializable snapshot returned by a configuration provider.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderUpdate {
-    /// Provider identity.
-    pub source: String,
-    /// Provider-specific revision.
-    pub revision: String,
     /// Partial configuration carried by this update.
     pub partial_ir: PartialIR,
 }
 
 impl ProviderUpdate {
     /// Creates a provider update.
-    pub fn new(
-        source: impl Into<String>,
-        revision: impl Into<String>,
-        partial_ir: PartialIR,
-    ) -> Self {
-        Self {
-            source: source.into(),
-            revision: revision.into(),
-            partial_ir,
-        }
+    pub const fn new(partial_ir: PartialIR) -> Self {
+        Self { partial_ir }
+    }
+
+    /// Returns the provider identity carried by the partial IR.
+    pub fn source(&self) -> &str {
+        &self.partial_ir.source
+    }
+
+    /// Returns the provider revision carried by the partial IR.
+    pub fn version(&self) -> &str {
+        &self.partial_ir.version
+    }
+}
+
+impl From<PartialIR> for ProviderUpdate {
+    fn from(partial_ir: PartialIR) -> Self {
+        Self::new(partial_ir)
     }
 }
 
@@ -415,8 +431,18 @@ pub trait ConfigProvider: Send + Sync {
     /// Provider-specific operational error.
     type Error: Error + Send + Sync + 'static;
 
+    /// Stable provider identity.
+    fn id(&self) -> &str;
+
     /// Loads the current complete snapshot from this provider.
     async fn load(&self) -> Result<ProviderUpdate, Self::Error>;
+
+    /// Streams updates until the provider stops or shutdown is requested.
+    async fn watch(
+        &self,
+        tx: mpsc::Sender<ProviderUpdate>,
+        shutdown: watch::Receiver<bool>,
+    ) -> Result<(), Self::Error>;
 }
 
 /// Why a compiled IR could not be safely applied.
@@ -474,6 +500,33 @@ pub enum ValidationError {
         /// Endpoint address.
         address: String,
     },
+    /// A TLS bundle contains an invalid exact or wildcard domain.
+    #[error("TLS bundle `{bundle}` contains invalid domain `{domain}`")]
+    InvalidTlsDomain {
+        /// TLS bundle ID.
+        bundle: String,
+        /// Invalid domain.
+        domain: String,
+    },
+    /// More than one TLS bundle claims the same SNI domain.
+    #[error("TLS domain `{domain}` is claimed by both `{first_bundle}` and `{second_bundle}`")]
+    DuplicateTlsDomain {
+        /// Duplicated domain.
+        domain: String,
+        /// First bundle claiming the domain.
+        first_bundle: String,
+        /// Second bundle claiming the domain.
+        second_bundle: String,
+    },
+    /// More than one TLS bundle is marked as the default.
+    #[error("multiple TLS bundles are marked as default")]
+    MultipleDefaultTlsBundles,
+    /// A TLS listener uses global SNI lookup but no bundles are available.
+    #[error("TLS listener `{listener}` has no TLS bundles available")]
+    TlsListenerWithoutBundles {
+        /// Listener ID.
+        listener: String,
+    },
 }
 
 impl CompiledIR {
@@ -488,6 +541,8 @@ impl CompiledIR {
             "listener",
         )?;
 
+        let mut default_tls_bundle = None;
+        let mut claimed_domains = BTreeMap::<String, String>::new();
         for (id, tls_bundle) in &self.tls_bundles {
             require_non_empty("tls_bundle_id", id)?;
             if tls_bundle.certificate_chain.is_empty() {
@@ -499,6 +554,28 @@ impl CompiledIR {
                 return Err(ValidationError::EmptyField {
                     field: "private_key",
                 });
+            }
+            if tls_bundle.is_default {
+                if default_tls_bundle.is_some() {
+                    return Err(ValidationError::MultipleDefaultTlsBundles);
+                }
+                default_tls_bundle = Some(id.as_str());
+            }
+            for domain in &tls_bundle.domains {
+                if !valid_tls_domain(domain) {
+                    return Err(ValidationError::InvalidTlsDomain {
+                        bundle: id.clone(),
+                        domain: domain.clone(),
+                    });
+                }
+                let normalized = domain.to_ascii_lowercase();
+                if let Some(first_bundle) = claimed_domains.insert(normalized, id.clone()) {
+                    return Err(ValidationError::DuplicateTlsDomain {
+                        domain: domain.clone(),
+                        first_bundle,
+                        second_bundle: id.clone(),
+                    });
+                }
             }
         }
         for id in self.secrets.keys() {
@@ -531,7 +608,11 @@ impl CompiledIR {
         for listener in &self.listeners {
             require_non_empty("listener.id", &listener.id)?;
             require_non_empty("listener.address", &listener.address)?;
-            if let Some(bundle_id) = listener.tls_bundle_id.as_deref() {
+            unique_ids(
+                listener.tls_bundle_ids.iter().map(String::as_str),
+                "tls_bundle",
+            )?;
+            for bundle_id in &listener.tls_bundle_ids {
                 if !self.tls_bundles.contains_key(bundle_id) {
                     return Err(ValidationError::MissingReference {
                         owner: format!("listener `{}`", listener.id),
@@ -539,6 +620,16 @@ impl CompiledIR {
                         id: bundle_id.to_owned(),
                     });
                 }
+            }
+            if matches!(
+                listener.protocol,
+                ListenerProtocol::Https | ListenerProtocol::TcpTls
+            ) && listener.tls_bundle_ids.is_empty()
+                && self.tls_bundles.is_empty()
+            {
+                return Err(ValidationError::TlsListenerWithoutBundles {
+                    listener: listener.id.clone(),
+                });
             }
 
             unique_ids(
@@ -616,6 +707,26 @@ fn validate_match(route_id: &str, expression: &MatchAST) -> Result<(), Validatio
     }
 }
 
+fn valid_tls_domain(domain: &str) -> bool {
+    if domain.is_empty() || domain.trim() != domain {
+        return false;
+    }
+
+    let host = domain.strip_prefix("*.").unwrap_or(domain);
+    if host.is_empty() || host.contains('*') || host.starts_with('.') || host.ends_with('.') {
+        return false;
+    }
+
+    host.split('.').all(|label| {
+        !label.is_empty()
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    })
+}
+
 fn require_non_empty(field: &'static str, value: &str) -> Result<(), ValidationError> {
     if value.trim().is_empty() {
         Err(ValidationError::EmptyField { field })
@@ -653,6 +764,12 @@ pub enum MergeError {
         /// Offending source.
         source_name: String,
     },
+    /// Two providers define incompatible immutable listener properties.
+    #[error("listener `{listener}` has conflicting address or protocol definitions")]
+    ListenerConflict {
+        /// Conflicting listener ID.
+        listener: String,
+    },
     /// The merged result is invalid.
     #[error(transparent)]
     Invalid(#[from] ValidationError),
@@ -664,8 +781,10 @@ pub struct Merger;
 impl Merger {
     /// Merges snapshots from left to right.
     ///
-    /// Resources with the same ID are replaced by later snapshots. Validation
-    /// runs on the merged result before it is returned.
+    /// Providers may contribute different routes to the same listener; those
+    /// routes and TLS references are merged. Other resources are namespaced as
+    /// `id@provider` unless the ID is already fully qualified. Validation runs
+    /// on the merged result before it is returned.
     pub fn merge(parts: &[PartialIR]) -> Result<CompiledIR, MergeError> {
         let mut listeners = BTreeMap::new();
         let mut clusters = BTreeMap::new();
@@ -686,16 +805,27 @@ impl Merger {
 
             versions.push(format!("{}:{}", part.source, part.version));
             for listener in &part.listeners {
-                listeners.insert(listener.id.clone(), listener.clone());
+                merge_listener(
+                    &mut listeners,
+                    listener_for_provider(listener, &part.source),
+                )?;
             }
             for cluster in &part.clusters {
-                clusters.insert(cluster.id.clone(), cluster.clone());
+                let mut cluster = cluster.clone();
+                cluster.id = scoped_resource_id(&cluster.id, &part.source);
+                clusters.insert(cluster.id.clone(), cluster);
             }
             for filter in &part.filters {
-                filters.insert(filter.id.clone(), filter.clone());
+                let mut filter = filter.clone();
+                filter.id = scoped_resource_id(&filter.id, &part.source);
+                filters.insert(filter.id.clone(), filter);
             }
-            tls_bundles.extend(part.tls_bundles.clone());
-            secrets.extend(part.secrets.clone());
+            for (id, bundle) in &part.tls_bundles {
+                tls_bundles.insert(scoped_resource_id(id, &part.source), bundle.clone());
+            }
+            for (id, secret) in &part.secrets {
+                secrets.insert(scoped_resource_id(id, &part.source), secret.clone());
+            }
             metadata.labels.extend(part.metadata.labels.clone());
             metadata
                 .annotations
@@ -723,8 +853,96 @@ impl Merger {
     }
 }
 
+fn scoped_resource_id(id: &str, provider: &str) -> String {
+    if id.contains('@') {
+        id.to_owned()
+    } else {
+        format!("{id}@{provider}")
+    }
+}
+
+fn listener_for_provider(listener: &Listener, provider: &str) -> Listener {
+    let mut listener = listener.clone();
+    listener.tls_bundle_ids = listener
+        .tls_bundle_ids
+        .iter()
+        .map(|id| scoped_resource_id(id, provider))
+        .collect();
+    dedup_strings(&mut listener.tls_bundle_ids);
+
+    for route in &mut listener.routes {
+        route.id = scoped_resource_id(&route.id, provider);
+        route.filter_ids = route
+            .filter_ids
+            .iter()
+            .map(|id| scoped_resource_id(id, provider))
+            .collect();
+        dedup_strings(&mut route.filter_ids);
+        if let RouteAction::Forward { cluster_id, .. } = &mut route.action {
+            *cluster_id = scoped_resource_id(cluster_id, provider);
+        }
+    }
+    listener
+}
+
+fn dedup_strings(values: &mut Vec<String>) {
+    let mut seen = std::collections::BTreeSet::new();
+    values.retain(|value| seen.insert(value.clone()));
+}
+
+fn merge_listener(
+    listeners: &mut BTreeMap<String, Listener>,
+    listener: Listener,
+) -> Result<(), MergeError> {
+    let listener_id = listener.id.clone();
+    let Some(existing) = listeners.get_mut(&listener_id) else {
+        listeners.insert(listener_id, listener);
+        return Ok(());
+    };
+
+    if existing.address != listener.address || existing.protocol != listener.protocol {
+        return Err(MergeError::ListenerConflict {
+            listener: listener_id,
+        });
+    }
+
+    for tls_bundle_id in listener.tls_bundle_ids {
+        if !existing.tls_bundle_ids.contains(&tls_bundle_id) {
+            existing.tls_bundle_ids.push(tls_bundle_id);
+        }
+    }
+    for route in listener.routes {
+        if let Some(index) = existing
+            .routes
+            .iter()
+            .position(|existing_route| existing_route.id == route.id)
+        {
+            existing.routes[index] = route;
+        } else {
+            existing.routes.push(route);
+        }
+    }
+    existing.metadata.labels.extend(listener.metadata.labels);
+    existing
+        .metadata
+        .annotations
+        .extend(listener.metadata.annotations);
+    if existing.metadata.name.is_empty() {
+        existing.metadata.name = listener.metadata.name;
+    }
+    if existing.metadata.generation.is_none() {
+        existing.metadata.generation = listener.metadata.generation;
+    }
+    if existing.metadata.source.is_none() {
+        existing.metadata.source = listener.metadata.source;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
+    use std::convert::Infallible;
+
     use super::*;
 
     fn listener(id: &str) -> Listener {
@@ -732,7 +950,7 @@ mod tests {
             id: id.to_owned(),
             address: "127.0.0.1:8080".to_owned(),
             protocol: ListenerProtocol::Http,
-            tls_bundle_id: None,
+            tls_bundle_ids: Vec::new(),
             routes: vec![Route {
                 id: format!("{id}-route"),
                 match_ast: MatchAST::PathPrefix {
@@ -759,6 +977,37 @@ mod tests {
         }
     }
 
+    struct StaticProvider(PartialIR);
+
+    #[async_trait]
+    impl ConfigProvider for StaticProvider {
+        type Error = Infallible;
+
+        fn id(&self) -> &str {
+            &self.0.source
+        }
+
+        async fn load(&self) -> Result<ProviderUpdate, Self::Error> {
+            Ok(ProviderUpdate::new(self.0.clone()))
+        }
+
+        async fn watch(
+            &self,
+            _tx: mpsc::Sender<ProviderUpdate>,
+            _shutdown: watch::Receiver<bool>,
+        ) -> Result<(), Self::Error> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn provider_update_has_a_single_identity_source() {
+        let update = ProviderUpdate::new(partial("file", listener("web")));
+        assert_eq!(update.source(), "file");
+        assert_eq!(update.version(), "1");
+        assert_eq!(StaticProvider(update.partial_ir.clone()).id(), "file");
+    }
+
     #[test]
     fn merges_later_resources_by_id() {
         let compiled = Merger::merge(&[
@@ -768,8 +1017,128 @@ mod tests {
         .expect("valid merge");
 
         assert_eq!(compiled.listeners.len(), 1);
+        assert_eq!(compiled.listeners[0].routes.len(), 2);
+        assert_eq!(
+            compiled.listeners[0]
+                .routes
+                .iter()
+                .map(|route| route.id.as_str())
+                .collect::<Vec<_>>(),
+            ["public-route@old", "public-route@new"]
+        );
         assert_eq!(compiled.version, "old:1,new:1");
         compiled.validate().expect("valid compiled IR");
+    }
+
+    #[test]
+    fn merges_routes_from_different_providers_into_one_listener() {
+        let docker = PartialIR {
+            source: "docker".to_owned(),
+            version: "4".to_owned(),
+            listeners: vec![listener("web")],
+            ..PartialIR::default()
+        };
+        let file = PartialIR {
+            source: "file".to_owned(),
+            version: "9".to_owned(),
+            listeners: vec![listener("web")],
+            ..PartialIR::default()
+        };
+
+        let compiled = Merger::merge(&[docker, file]).expect("valid merge");
+        let listener = &compiled.listeners[0];
+
+        assert_eq!(compiled.listeners.len(), 1);
+        assert_eq!(listener.routes.len(), 2);
+        assert_eq!(listener.routes[0].id, "web-route@docker");
+        assert_eq!(listener.routes[1].id, "web-route@file");
+    }
+
+    #[test]
+    fn isolates_cluster_and_filter_ids_by_provider() {
+        let mut docker = partial("docker", listener("web"));
+        docker.listeners[0].routes[0].action = RouteAction::Forward {
+            cluster_id: "api".to_owned(),
+            rewrite_path: None,
+        };
+        docker.listeners[0].routes[0].filter_ids = vec!["auth".to_owned()];
+        docker.clusters = vec![Cluster {
+            id: "api".to_owned(),
+            endpoints: vec![Endpoint {
+                address: "10.0.0.1:8080".to_owned(),
+                weight: 1,
+            }],
+            protocol: ClusterProtocol::Http1,
+            load_balancing: LoadBalancingPolicy::RoundRobin,
+            connect_timeout_ms: None,
+            metadata: Metadata::default(),
+        }];
+        docker.filters = vec![Filter {
+            id: "auth".to_owned(),
+            kind: "auth".to_owned(),
+            failure_mode: FailureMode::Reject,
+            config: BTreeMap::new(),
+            metadata: Metadata::default(),
+        }];
+
+        let mut file = docker.clone();
+        file.source = "file".to_owned();
+        file.version = "2".to_owned();
+        file.clusters[0].endpoints[0].address = "10.0.0.2:8080".to_owned();
+
+        let compiled = Merger::merge(&[docker, file]).expect("valid merge");
+        assert_eq!(
+            compiled
+                .clusters
+                .iter()
+                .map(|cluster| cluster.id.as_str())
+                .collect::<Vec<_>>(),
+            ["api@docker", "api@file"]
+        );
+        assert_eq!(
+            compiled
+                .filters
+                .iter()
+                .map(|filter| filter.id.as_str())
+                .collect::<Vec<_>>(),
+            ["auth@docker", "auth@file"]
+        );
+        assert!(compiled.listeners[0].routes.iter().any(|route| matches!(
+            &route.action,
+            RouteAction::Forward { cluster_id, .. } if cluster_id == "api@docker"
+        )));
+        assert!(compiled.listeners[0].routes.iter().any(|route| matches!(
+            &route.action,
+            RouteAction::Forward { cluster_id, .. } if cluster_id == "api@file"
+        )));
+    }
+
+    #[test]
+    fn validates_wildcard_sni_bundles_and_global_https_lookup() {
+        let compiled = CompiledIR {
+            version: "1".to_owned(),
+            listeners: vec![Listener {
+                id: "https".to_owned(),
+                address: "0.0.0.0:443".to_owned(),
+                protocol: ListenerProtocol::Https,
+                tls_bundle_ids: Vec::new(),
+                routes: Vec::new(),
+                metadata: Metadata::default(),
+            }],
+            tls_bundles: BTreeMap::from([(
+                "wildcard".to_owned(),
+                TlsBundle {
+                    certificate_chain: SecretBytes::new(b"cert".to_vec()),
+                    private_key: SecretBytes::new(b"key".to_vec()),
+                    ca_bundle: None,
+                    domains: vec!["*.example.com".to_owned()],
+                    is_default: true,
+                },
+            )]),
+            ..CompiledIR::default()
+        };
+
+        compiled.validate().expect("valid SNI configuration");
     }
 
     #[test]

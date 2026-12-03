@@ -20,8 +20,8 @@ pub mod proto {
 pub use proto::{
     Cluster as ProtoCluster, CompiledIr as ProtoCompiledIr, Endpoint as ProtoEndpoint,
     Filter as ProtoFilter, Listener as ProtoListener, MatchAst as ProtoMatchAst,
-    Metadata as ProtoMetadata, Route as ProtoRoute, RouteAction as ProtoRouteAction, Snapshot,
-    SyncError, SyncRequest, SyncResponse, TlsBundle as ProtoTlsBundle,
+    Metadata as ProtoMetadata, Nack, Route as ProtoRoute, RouteAction as ProtoRouteAction,
+    Snapshot, SyncError, SyncRequest, SyncResponse, TlsBundle as ProtoTlsBundle,
     config_sync_client::ConfigSyncClient, config_sync_server::ConfigSyncServer,
 };
 
@@ -154,6 +154,8 @@ fn tls_bundle_to_proto(bundle: &TlsBundle) -> ProtoTlsBundle {
             .ca_bundle
             .as_ref()
             .map(|bundle| bundle.as_bytes().to_vec()),
+        domains: bundle.domains.clone(),
+        is_default: bundle.is_default,
     }
 }
 
@@ -162,6 +164,8 @@ fn tls_bundle_from_proto(bundle: ProtoTlsBundle) -> TlsBundle {
         certificate_chain: SecretBytes::new(bundle.certificate_chain),
         private_key: SecretBytes::new(bundle.private_key),
         ca_bundle: bundle.ca_bundle.map(SecretBytes::new),
+        domains: bundle.domains,
+        is_default: bundle.is_default,
     }
 }
 
@@ -170,7 +174,7 @@ fn listener_to_proto(listener: &Listener) -> ProtoListener {
         id: listener.id.clone(),
         address: listener.address.clone(),
         protocol: listener_protocol_to_proto(listener.protocol) as i32,
-        tls_bundle_id: listener.tls_bundle_id.clone(),
+        tls_bundle_ids: listener.tls_bundle_ids.clone(),
         routes: listener.routes.iter().map(route_to_proto).collect(),
         metadata: Some(metadata_to_proto(&listener.metadata)),
     }
@@ -181,7 +185,7 @@ fn listener_from_proto(value: ProtoListener) -> Result<Listener, ConversionError
         id: value.id,
         address: value.address,
         protocol: listener_protocol_from_proto(value.protocol)?,
-        tls_bundle_id: value.tls_bundle_id,
+        tls_bundle_ids: value.tls_bundle_ids,
         routes: value
             .routes
             .into_iter()
@@ -571,7 +575,7 @@ mod tests {
                 id: "public".to_owned(),
                 address: "0.0.0.0:443".to_owned(),
                 protocol: ListenerProtocol::Https,
-                tls_bundle_id: Some("public-cert".to_owned()),
+                tls_bundle_ids: vec!["public-cert".to_owned()],
                 routes: vec![Route {
                     id: "api".to_owned(),
                     match_ast: MatchAST::And {
@@ -617,6 +621,8 @@ mod tests {
                     certificate_chain: SecretBytes::new(b"cert".to_vec()),
                     private_key: SecretBytes::new(b"key".to_vec()),
                     ca_bundle: None,
+                    domains: vec!["api.example.com".to_owned()],
+                    is_default: true,
                 },
             )]),
             secrets: BTreeMap::from([("token".to_owned(), SecretBytes::new(b"secret".to_vec()))]),
@@ -639,6 +645,20 @@ mod tests {
         let round_trip = compiled_ir_from_proto(decoded).expect("wire IR must validate");
 
         assert_eq!(round_trip, ir);
+    }
+
+    #[test]
+    fn nack_round_trips_through_sync_request() {
+        let request = SyncRequest {
+            payload: Some(proto::sync_request::Payload::Nack(Nack {
+                snapshot_hash: "abc123".to_owned(),
+                error_message: "failed to apply snapshot".to_owned(),
+            })),
+        };
+
+        let encoded = request.encode_to_vec();
+        let decoded = SyncRequest::decode(encoded.as_slice()).expect("request must decode");
+        assert_eq!(decoded, request);
     }
 
     #[test]

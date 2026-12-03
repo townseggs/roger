@@ -637,6 +637,7 @@ dependencies = [
  "async-trait",
  "serde",
  "thiserror",
+ "tokio",
 ]
 
 [[package]]
@@ -671,6 +672,7 @@ name = "roger-proxy"
 version = "0.1.0"
 dependencies = [
  "roger-ir",
+ "roger-proto",
 ]
 
 [[package]]

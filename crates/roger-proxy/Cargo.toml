@@ -8,6 +8,7 @@ repository.workspace = true
 
 [dependencies]
 roger-ir.workspace = true
+roger-proto.workspace = true
 
 [lints]
 workspace = true
