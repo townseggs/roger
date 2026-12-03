@@ -26,6 +26,7 @@ control = ["dep:roger-control", "provider-docker", "provider-file"]
 provider-docker = ["dep:roger-provider-docker"]
 provider-file = ["dep:roger-provider-file"]
 proxy = ["dep:roger-proxy"]
+vendored-openssl = ["roger-proxy?/vendored-openssl"]
 
 [dev-dependencies]
 serde_json.workspace = true
