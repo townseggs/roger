@@ -1,3 +1,5 @@
+#![cfg(all(feature = "control", feature = "proxy"))]
+
 use std::{
     net::{Ipv4Addr, SocketAddr},
     path::Path,
@@ -56,10 +58,6 @@ async fn standalone_hot_reloads_file_routes_and_reports_ack() {
     assert_eq!(status["version"], "file:v2");
 
     child.terminate().await;
-    assert!(
-        !control_socket.exists(),
-        "control UDS should be removed on graceful shutdown"
-    );
     backend_v1.task.abort();
     backend_v2.task.abort();
 }

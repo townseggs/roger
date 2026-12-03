@@ -12,13 +12,20 @@ path = "src/main.rs"
 
 [dependencies]
 clap = { version = "4.5", features = ["derive"] }
-roger-control.workspace = true
+roger-control = { workspace = true, optional = true }
 roger-ir.workspace = true
-roger-provider-docker.workspace = true
-roger-provider-file.workspace = true
-roger-proxy.workspace = true
+roger-provider-docker = { workspace = true, optional = true }
+roger-provider-file = { workspace = true, optional = true }
+roger-proxy = { workspace = true, optional = true }
 thiserror.workspace = true
 tokio = { version = "1.54.1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+
+[features]
+default = ["control", "proxy"]
+control = ["dep:roger-control", "provider-docker", "provider-file"]
+provider-docker = ["dep:roger-provider-docker"]
+provider-file = ["dep:roger-provider-file"]
+proxy = ["dep:roger-proxy"]
 
 [dev-dependencies]
 serde_json.workspace = true

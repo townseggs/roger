@@ -1,20 +1,25 @@
 //! Command-line configuration, runtime composition, and process lifecycle.
 
-use std::{
-    net::{IpAddr, SocketAddr},
-    path::PathBuf,
-    sync::Arc,
-    time::Duration,
-};
+use std::{fmt, net::SocketAddr, path::PathBuf, str::FromStr, sync::Arc, time::Duration};
 
-use clap::{Args, Parser, Subcommand, ValueEnum};
+#[cfg(feature = "control")]
+use std::net::IpAddr;
+
+#[cfg(feature = "control")]
+use clap::ValueEnum;
+use clap::{Args, Parser, Subcommand};
+#[cfg(feature = "control")]
 use roger_control::{
-    Aggregator, AggregatorConfig, AggregatorError, CompiledSnapshot, ControlError, ListenEndpoint,
-    ProviderRef, SyncHub, serve_admin, serve_grpc, wait_for_shutdown,
+    Aggregator, AggregatorConfig, AggregatorError, CompiledSnapshot, ControlError, ProviderRef,
+    SyncHub, serve_admin, serve_grpc,
 };
+#[cfg(feature = "proxy")]
 use roger_ir::ListenerProtocol;
+#[cfg(feature = "control")]
 use roger_provider_docker::{DockerMode, DockerProvider, DockerProviderConfig, SwarmEndpointMode};
+#[cfg(feature = "control")]
 use roger_provider_file::{FileProvider, FileProviderConfig};
+#[cfg(feature = "proxy")]
 use roger_proxy::{ConfigSyncConfig, DataPlane, DataPlaneConfig, StaticListenerConfig};
 use thiserror::Error;
 use tokio::{
@@ -22,10 +27,54 @@ use tokio::{
     task::{JoinHandle, JoinSet},
 };
 
+#[cfg(feature = "control")]
 pub use roger_control as control;
+#[cfg(feature = "control")]
 pub use roger_provider_docker as provider_docker;
+#[cfg(feature = "control")]
 pub use roger_provider_file as provider_file;
+#[cfg(feature = "proxy")]
 pub use roger_proxy as proxy;
+
+/// Control/proxy connection endpoint independent of the control-plane crate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Endpoint {
+    /// TCP socket address parsed from `tcp://host:port`.
+    Tcp(String),
+    /// Unix-domain socket path parsed from `unix:///path/to/socket`.
+    Unix(PathBuf),
+}
+
+impl fmt::Display for Endpoint {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Tcp(address) => write!(formatter, "tcp://{address}"),
+            Self::Unix(path) => write!(formatter, "unix://{}", path.display()),
+        }
+    }
+}
+
+impl FromStr for Endpoint {
+    type Err = EndpointParseError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        if let Some(address) = value.strip_prefix("tcp://") {
+            if !address.is_empty() {
+                return Ok(Self::Tcp(address.to_owned()));
+            }
+        } else if let Some(path) = value.strip_prefix("unix://") {
+            if !path.is_empty() {
+                return Ok(Self::Unix(PathBuf::from(path)));
+            }
+        }
+        Err(EndpointParseError(value.to_owned()))
+    }
+}
+
+/// Invalid control/proxy endpoint.
+#[derive(Debug, Error)]
+#[error("invalid endpoint `{0}`; expected tcp://host:port or unix:///path")]
+pub struct EndpointParseError(String);
 
 /// Roger command-line interface.
 #[derive(Debug, Clone, Parser)]
@@ -44,14 +93,18 @@ pub struct Cli {
 #[derive(Debug, Clone, Subcommand)]
 pub enum Command {
     /// Run control and proxy lifecycle in one process over a Unix socket.
+    #[cfg(all(feature = "control", feature = "proxy"))]
     Standalone(StandaloneArgs),
     /// Run the control plane.
+    #[cfg(feature = "control")]
     Control(ControlArgs),
     /// Run the data-plane proxy.
+    #[cfg(feature = "proxy")]
     Proxy(ProxyArgs),
 }
 
 /// Docker discovery mode exposed by the CLI.
+#[cfg(feature = "control")]
 #[derive(Debug, Clone, Copy, Default, ValueEnum)]
 pub enum DockerModeArg {
     /// Inspect local standalone containers.
@@ -61,6 +114,7 @@ pub enum DockerModeArg {
     Swarm,
 }
 
+#[cfg(feature = "control")]
 impl From<DockerModeArg> for DockerMode {
     fn from(value: DockerModeArg) -> Self {
         match value {
@@ -71,6 +125,7 @@ impl From<DockerModeArg> for DockerMode {
 }
 
 /// Swarm endpoint strategy exposed by the CLI.
+#[cfg(feature = "control")]
 #[derive(Debug, Clone, Copy, Default, ValueEnum)]
 pub enum SwarmEndpointModeArg {
     /// Use service virtual IPs.
@@ -80,6 +135,7 @@ pub enum SwarmEndpointModeArg {
     Task,
 }
 
+#[cfg(feature = "control")]
 impl From<SwarmEndpointModeArg> for SwarmEndpointMode {
     fn from(value: SwarmEndpointModeArg) -> Self {
         match value {
@@ -90,11 +146,12 @@ impl From<SwarmEndpointModeArg> for SwarmEndpointMode {
 }
 
 /// Control-plane process arguments.
+#[cfg(feature = "control")]
 #[derive(Debug, Clone, Args)]
 pub struct ControlArgs {
     /// ConfigSync gRPC endpoint.
-    #[arg(long, default_value = "tcp://127.0.0.1:50051", value_parser = parse_control_endpoint)]
-    pub listen: ListenEndpoint,
+    #[arg(long, default_value = "tcp://127.0.0.1:50051", value_parser = parse_endpoint)]
+    pub listen: Endpoint,
     /// Admin HTTP listen address.
     #[arg(long, default_value = "127.0.0.1:9090")]
     pub admin_listen: SocketAddr,
@@ -136,6 +193,7 @@ pub struct ControlArgs {
     pub debounce_ms: u64,
 }
 
+#[cfg(feature = "control")]
 impl ControlArgs {
     /// Provider bootstrap configuration.
     pub fn provider_config(&self) -> ProviderLaunchConfig {
@@ -168,14 +226,18 @@ impl ControlArgs {
 }
 
 /// Data-plane process arguments.
+#[cfg(feature = "proxy")]
 #[derive(Debug, Clone, Args)]
 pub struct ProxyArgs {
     /// ConfigSync control endpoint used by the proxy.
-    #[arg(long, default_value = "tcp://127.0.0.1:50051", value_parser = parse_control_endpoint)]
-    pub control_endpoint: ListenEndpoint,
+    #[arg(long, default_value = "tcp://127.0.0.1:50051", value_parser = parse_endpoint)]
+    pub control_endpoint: Endpoint,
     /// Proxy traffic listen address.
     #[arg(long, default_value = "0.0.0.0:8080")]
     pub listen: SocketAddr,
+    /// Optional HTTPS/websecure cold-start listener.
+    #[arg(long)]
+    pub https_listen: Option<SocketAddr>,
     /// Optional proxy admin listen address reserved for future integration.
     #[arg(long)]
     pub admin_listen: Option<SocketAddr>,
@@ -190,12 +252,14 @@ pub struct ProxyArgs {
     pub cache_path: Option<PathBuf>,
 }
 
+#[cfg(feature = "proxy")]
 impl ProxyArgs {
     /// Data-plane bootstrap configuration.
     pub fn runtime_config(&self) -> ProxyRuntimeConfig {
         ProxyRuntimeConfig {
             control_endpoint: self.control_endpoint.clone(),
             listen: self.listen,
+            https_listen: self.https_listen,
             admin_listen: self.admin_listen,
             client_id: self.client_id.clone(),
             listener_id: self.listener_id.clone(),
@@ -205,6 +269,7 @@ impl ProxyArgs {
 }
 
 /// Standalone arguments for control plus proxy in one process.
+#[cfg(all(feature = "control", feature = "proxy"))]
 #[derive(Debug, Clone, Args)]
 pub struct StandaloneArgs {
     /// Unix socket shared by control and proxy.
@@ -216,6 +281,9 @@ pub struct StandaloneArgs {
     /// Proxy traffic listen address.
     #[arg(long, default_value = "0.0.0.0:8080")]
     pub listen: SocketAddr,
+    /// Optional HTTPS/websecure cold-start listener.
+    #[arg(long)]
+    pub https_listen: Option<SocketAddr>,
     /// YAML file provider configuration paths.
     #[arg(long = "file-provider")]
     pub file_providers: Vec<PathBuf>,
@@ -258,6 +326,7 @@ pub struct StandaloneArgs {
 }
 
 /// Provider startup configuration passed to the integration hook.
+#[cfg(feature = "control")]
 #[derive(Debug, Clone)]
 pub struct ProviderLaunchConfig {
     /// YAML file provider configuration paths.
@@ -271,6 +340,7 @@ pub struct ProviderLaunchConfig {
 }
 
 /// Docker provider startup configuration.
+#[cfg(feature = "control")]
 #[derive(Debug, Clone)]
 pub struct DockerLaunchConfig {
     /// Discovery mode.
@@ -292,12 +362,15 @@ pub struct DockerLaunchConfig {
 }
 
 /// Proxy startup configuration passed to the integration hook.
+#[cfg(feature = "proxy")]
 #[derive(Debug, Clone)]
 pub struct ProxyRuntimeConfig {
     /// ConfigSync control endpoint.
-    pub control_endpoint: ListenEndpoint,
+    pub control_endpoint: Endpoint,
     /// Proxy traffic listen address.
     pub listen: SocketAddr,
+    /// Optional HTTPS/websecure listener.
+    pub https_listen: Option<SocketAddr>,
     /// Optional proxy admin address reserved for future integration.
     pub admin_listen: Option<SocketAddr>,
     /// Stable client identity.
@@ -311,6 +384,7 @@ pub struct ProxyRuntimeConfig {
 /// Integration seam retained for tests and alternate process composition.
 pub trait RuntimeHooks: Send + Sync {
     /// Starts provider aggregation and returns its background tasks.
+    #[cfg(feature = "control")]
     fn start_providers(
         &self,
         config: &ProviderLaunchConfig,
@@ -320,6 +394,7 @@ pub trait RuntimeHooks: Send + Sync {
     ) -> Result<Vec<RuntimeTask>, CliError>;
 
     /// Starts the data-plane proxy and returns its background tasks.
+    #[cfg(feature = "proxy")]
     fn start_proxy(
         &self,
         config: &ProxyRuntimeConfig,
@@ -334,6 +409,7 @@ pub type RuntimeTask = JoinHandle<Result<(), CliError>>;
 pub struct IntegratedRuntimeHooks;
 
 impl RuntimeHooks for IntegratedRuntimeHooks {
+    #[cfg(feature = "control")]
     fn start_providers(
         &self,
         config: &ProviderLaunchConfig,
@@ -363,6 +439,7 @@ impl RuntimeHooks for IntegratedRuntimeHooks {
         Ok(vec![aggregator_task, bridge_task])
     }
 
+    #[cfg(feature = "proxy")]
     fn start_proxy(
         &self,
         config: &ProxyRuntimeConfig,
@@ -386,6 +463,13 @@ impl RuntimeHooks for IntegratedRuntimeHooks {
                 config.listen.to_string(),
                 ListenerProtocol::Http,
             ));
+            if let Some(https_listen) = config.https_listen {
+                data_plane.static_listeners.push(StaticListenerConfig::new(
+                    "websecure",
+                    https_listen.to_string(),
+                    ListenerProtocol::Https,
+                ));
+            }
 
             let prepared = DataPlane::new(data_plane)
                 .bootstrap()
@@ -405,9 +489,11 @@ impl RuntimeHooks for IntegratedRuntimeHooks {
 #[derive(Debug, Error)]
 pub enum CliError {
     /// Control-plane service failed.
+    #[cfg(feature = "control")]
     #[error(transparent)]
     Control(#[from] ControlError),
     /// Provider aggregation failed.
+    #[cfg(feature = "control")]
     #[error(transparent)]
     Aggregator(#[from] AggregatorError),
     /// Socket binding or filesystem operation failed.
@@ -420,6 +506,7 @@ pub enum CliError {
     #[error("invalid runtime configuration: {0}")]
     Configuration(String),
     /// Pingora data plane failed.
+    #[cfg(feature = "proxy")]
     #[error("data plane failed: {0}")]
     Proxy(String),
 }
@@ -431,12 +518,16 @@ pub async fn run(
     hooks: Arc<dyn RuntimeHooks>,
 ) -> Result<(), CliError> {
     match cli.command {
+        #[cfg(feature = "control")]
         Command::Control(args) => run_control(args, shutdown, hooks).await,
+        #[cfg(feature = "proxy")]
         Command::Proxy(args) => run_proxy(args, shutdown, hooks).await,
+        #[cfg(all(feature = "control", feature = "proxy"))]
         Command::Standalone(args) => run_standalone(args, shutdown, hooks).await,
     }
 }
 
+#[cfg(feature = "control")]
 async fn run_control(
     args: ControlArgs,
     shutdown: watch::Receiver<bool>,
@@ -469,6 +560,7 @@ async fn run_control(
     supervise(shutdown, tasks).await
 }
 
+#[cfg(feature = "proxy")]
 async fn run_proxy(
     args: ProxyArgs,
     shutdown: watch::Receiver<bool>,
@@ -478,13 +570,14 @@ async fn run_proxy(
     supervise(shutdown, tasks).await
 }
 
+#[cfg(all(feature = "control", feature = "proxy"))]
 async fn run_standalone(
     args: StandaloneArgs,
     shutdown: watch::Receiver<bool>,
     hooks: Arc<dyn RuntimeHooks>,
 ) -> Result<(), CliError> {
     let control = ControlArgs {
-        listen: ListenEndpoint::Unix(args.control_socket.clone()),
+        listen: Endpoint::Unix(args.control_socket.clone()),
         admin_listen: args.admin_listen,
         file_providers: args.file_providers,
         cert_dir: args.cert_dir,
@@ -502,8 +595,9 @@ async fn run_standalone(
         debounce_ms: args.debounce_ms,
     };
     let proxy = ProxyArgs {
-        control_endpoint: ListenEndpoint::Unix(args.control_socket),
+        control_endpoint: Endpoint::Unix(args.control_socket),
         listen: args.listen,
+        https_listen: args.https_listen,
         admin_listen: None,
         client_id: "roger-standalone-proxy".to_owned(),
         listener_id: "web".to_owned(),
@@ -539,6 +633,7 @@ async fn run_standalone(
     supervise(shutdown, tasks).await
 }
 
+#[cfg(feature = "control")]
 fn lift_control_task(task: JoinHandle<Result<(), ControlError>>) -> RuntimeTask {
     tokio::spawn(async move {
         match task.await {
@@ -581,6 +676,7 @@ async fn supervise(
     }
 }
 
+#[cfg(feature = "control")]
 fn build_providers(config: &ProviderLaunchConfig) -> Result<Vec<ProviderRef>, CliError> {
     let mut providers: Vec<ProviderRef> = Vec::new();
 
@@ -646,10 +742,21 @@ fn build_providers(config: &ProviderLaunchConfig) -> Result<Vec<ProviderRef>, Cl
     Ok(providers)
 }
 
-fn parse_control_endpoint(value: &str) -> Result<ListenEndpoint, String> {
+fn parse_endpoint(value: &str) -> Result<Endpoint, String> {
     value
         .parse()
-        .map_err(|error: ControlError| error.to_string())
+        .map_err(|error: EndpointParseError| error.to_string())
+}
+
+async fn wait_for_shutdown(mut shutdown: watch::Receiver<bool>) {
+    if *shutdown.borrow() {
+        return;
+    }
+    while shutdown.changed().await.is_ok() {
+        if *shutdown.borrow() {
+            return;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -657,34 +764,42 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_all_cli_modes_and_provider_controls() {
+    fn parses_control_endpoint_without_control_dependency() {
+        assert_eq!(
+            "tcp://127.0.0.1:50051"
+                .parse::<Endpoint>()
+                .expect("TCP endpoint"),
+            Endpoint::Tcp("127.0.0.1:50051".to_owned())
+        );
+        assert_eq!(
+            "unix:///tmp/roger.sock"
+                .parse::<Endpoint>()
+                .expect("Unix endpoint"),
+            Endpoint::Unix(PathBuf::from("/tmp/roger.sock"))
+        );
+    }
+
+    #[cfg(feature = "control")]
+    #[test]
+    fn parses_control_cli_and_provider_controls() {
         let cli = Cli::try_parse_from([
             "roger",
-            "standalone",
-            "--control-socket",
-            "/tmp/roger-test.sock",
+            "control",
             "--listen",
-            "127.0.0.1:18080",
-            "--file-provider",
-            "/etc/roger.yaml",
-            "--cert-dir",
-            "/etc/roger/certs",
+            "unix:///tmp/control.sock",
             "--docker-provider",
             "--docker-mode",
             "swarm",
             "--fallback-node-ip",
             "192.0.2.10",
         ])
-        .expect("standalone CLI");
+        .expect("control CLI");
         match cli.command {
-            Command::Standalone(args) => {
-                assert_eq!(args.control_socket, PathBuf::from("/tmp/roger-test.sock"));
+            Command::Control(args) => {
                 assert_eq!(
                     args.listen,
-                    "127.0.0.1:18080".parse().expect("socket address")
+                    Endpoint::Unix(PathBuf::from("/tmp/control.sock"))
                 );
-                assert_eq!(args.file_providers.len(), 1);
-                assert_eq!(args.cert_dir, Some(PathBuf::from("/etc/roger/certs")));
                 assert!(args.docker_provider);
                 assert!(matches!(args.docker_mode, DockerModeArg::Swarm));
                 assert_eq!(
@@ -692,24 +807,20 @@ mod tests {
                     Some("192.0.2.10".parse().expect("IP address"))
                 );
             }
-            _ => panic!("expected standalone command"),
+            _ => panic!("expected control command"),
         }
+    }
 
-        let cli = Cli::try_parse_from([
-            "roger",
-            "control",
-            "--listen",
-            "unix:///tmp/control.sock",
-            "--docker-provider",
-        ])
-        .expect("control CLI");
-        assert!(matches!(cli.command, Command::Control(_)));
-
+    #[cfg(feature = "proxy")]
+    #[test]
+    fn parses_proxy_cli_cache_and_https_listener() {
         let cli = Cli::try_parse_from([
             "roger",
             "proxy",
             "--control-endpoint",
             "tcp://127.0.0.1:50051",
+            "--https-listen",
+            "127.0.0.1:18443",
             "--cache-path",
             "/tmp/roger-cache.json",
         ])
@@ -720,11 +831,52 @@ mod tests {
                     args.cache_path,
                     Some(PathBuf::from("/tmp/roger-cache.json"))
                 );
+                assert_eq!(
+                    args.https_listen,
+                    Some("127.0.0.1:18443".parse().expect("HTTPS address"))
+                );
             }
             _ => panic!("expected proxy command"),
         }
     }
 
+    #[cfg(all(feature = "control", feature = "proxy"))]
+    #[test]
+    fn parses_standalone_cli() {
+        let cli = Cli::try_parse_from([
+            "roger",
+            "standalone",
+            "--control-socket",
+            "/tmp/roger-test.sock",
+            "--listen",
+            "127.0.0.1:18080",
+            "--https-listen",
+            "127.0.0.1:18443",
+            "--file-provider",
+            "/etc/roger.yaml",
+            "--cert-dir",
+            "/etc/roger/certs",
+        ])
+        .expect("standalone CLI");
+        match cli.command {
+            Command::Standalone(args) => {
+                assert_eq!(args.control_socket, PathBuf::from("/tmp/roger-test.sock"));
+                assert_eq!(
+                    args.listen,
+                    "127.0.0.1:18080".parse().expect("socket address")
+                );
+                assert_eq!(
+                    args.https_listen,
+                    Some("127.0.0.1:18443".parse().expect("HTTPS address"))
+                );
+                assert_eq!(args.file_providers.len(), 1);
+                assert_eq!(args.cert_dir, Some(PathBuf::from("/etc/roger/certs")));
+            }
+            _ => panic!("expected standalone command"),
+        }
+    }
+
+    #[cfg(feature = "proxy")]
     #[tokio::test]
     async fn proxy_mode_exits_when_shutdown_is_requested() {
         let cli = Cli::try_parse_from(["roger", "proxy"]).expect("proxy CLI");

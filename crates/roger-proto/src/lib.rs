@@ -17,12 +17,15 @@ pub mod proto {
     tonic::include_proto!("roger.sync.v1");
 }
 
+#[cfg(feature = "client")]
+pub use proto::config_sync_client::ConfigSyncClient;
+#[cfg(feature = "server")]
+pub use proto::config_sync_server::ConfigSyncServer;
 pub use proto::{
     Cluster as ProtoCluster, CompiledIr as ProtoCompiledIr, Endpoint as ProtoEndpoint,
     Filter as ProtoFilter, Listener as ProtoListener, MatchAst as ProtoMatchAst,
     Metadata as ProtoMetadata, Nack, Route as ProtoRoute, RouteAction as ProtoRouteAction,
     Snapshot, SyncError, SyncRequest, SyncResponse, TlsBundle as ProtoTlsBundle,
-    config_sync_client::ConfigSyncClient, config_sync_server::ConfigSyncServer,
 };
 
 /// Computes a stable SHA-256 digest over the canonical JSON representation.
