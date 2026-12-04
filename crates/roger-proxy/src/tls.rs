@@ -60,10 +60,10 @@ impl<T> SniIndex<T> {
             if let Some(certificate) = self.exact.get(host) {
                 return Some(certificate);
             }
-            if let Some((_, suffix)) = host.split_once('.') {
-                if let Some(certificate) = self.wildcard.get(suffix) {
-                    return Some(certificate);
-                }
+            if let Some((_, suffix)) = host.split_once('.')
+                && let Some(certificate) = self.wildcard.get(suffix)
+            {
+                return Some(certificate);
             }
         }
         self.default.as_ref()

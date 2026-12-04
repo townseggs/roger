@@ -159,6 +159,12 @@ struct ListenerBinding {
     listener: Arc<ListenerRuntime>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ListenerSpec {
+    pub(crate) address: SocketAddr,
+    pub(crate) protocol: ListenerProtocol,
+}
+
 /// Per-cluster immutable Pingora load balancer.
 pub struct ClusterRuntime {
     cluster: Arc<Cluster>,
@@ -288,6 +294,18 @@ impl RuntimeState {
             .filter_map(|listener| self.listeners.get(&listener.id))
     }
 
+    pub(crate) fn listener_specs(&self) -> impl Iterator<Item = (&str, ListenerSpec)> {
+        self.listener_bindings.iter().map(|binding| {
+            (
+                binding.listener.id.as_str(),
+                ListenerSpec {
+                    address: binding.address,
+                    protocol: binding.listener.protocol,
+                },
+            )
+        })
+    }
+
     pub(crate) fn listener_for_server_addr(
         &self,
         address: &SocketAddr,
@@ -397,6 +415,16 @@ impl ProxyRuntime {
         ir: CompiledIR,
         snapshot_hash: impl Into<String>,
     ) -> Result<BuildOutcome, BuildError> {
+        let outcome = self.prepare_ir(ir, snapshot_hash).await?;
+        self.publish_prepared(Arc::clone(&outcome.state));
+        Ok(outcome)
+    }
+
+    pub(crate) async fn prepare_ir(
+        &self,
+        ir: CompiledIR,
+        snapshot_hash: impl Into<String>,
+    ) -> Result<BuildOutcome, BuildError> {
         let _apply_guard = self.apply_lock.lock().await;
         let previous = self.state.load_full();
         let snapshot_hash = snapshot_hash.into();
@@ -408,9 +436,12 @@ impl ProxyRuntime {
         })?;
         state.snapshot_hash = Arc::from(snapshot_hash);
         let state = Arc::clone(&outcome.state);
-        self.state.store(Arc::clone(&state));
         outcome.state = state;
         Ok(outcome)
+    }
+
+    pub(crate) fn publish_prepared(&self, state: Arc<RuntimeState>) {
+        self.state.store(state);
     }
 
     /// Returns an immutable, cheap reference to the current generation.
@@ -552,13 +583,12 @@ fn check_capabilities(ir: &CompiledIR) -> Result<(), BuildError> {
                 rewrite_path: Some(path),
                 ..
             } = &route.action
+                && !path.starts_with('/')
             {
-                if !path.starts_with('/') {
-                    return Err(BuildError::Unsupported(format!(
-                        "route `{}` rewrite_path must begin with `/`",
-                        route.id
-                    )));
-                }
+                return Err(BuildError::Unsupported(format!(
+                    "route `{}` rewrite_path must begin with `/`",
+                    route.id
+                )));
             }
         }
     }

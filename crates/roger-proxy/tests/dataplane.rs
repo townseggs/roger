@@ -1,12 +1,17 @@
 use std::{
     collections::BTreeMap,
+    io::{Read, Write},
     pin::Pin,
     sync::{Arc, Mutex},
     time::Duration,
 };
 
 use futures_util::{Stream, StreamExt};
-use openssl::{asn1::Asn1Time, rsa::Rsa};
+use openssl::{
+    asn1::Asn1Time,
+    rsa::Rsa,
+    ssl::{SslConnector, SslMethod, SslVerifyMode},
+};
 use pingora::{
     apps::HttpServerApp,
     protocols::http::server::Session as DownstreamHttpSession,
@@ -25,8 +30,8 @@ use roger_ir::{
     TlsBundle,
 };
 use roger_proxy::{
-    ConfigSyncConfig, ConfigSyncer, DataPlane, DataPlaneConfig, DynamicProxy, ProxyRuntime,
-    StaticListenerConfig,
+    ConfigSyncConfig, ConfigSyncer, DataPlane, DataPlaneConfig, DynamicListenerManager,
+    DynamicProxy, ProxyRuntime, StaticListenerConfig,
     proto::{
         compiled_ir_to_proto, compute_hash,
         proto::{
@@ -315,6 +320,180 @@ fn snapshot(ir: CompiledIR) -> SyncResponse {
     }
 }
 
+fn listener(id: &str, address: std::net::SocketAddr, protocol: ListenerProtocol) -> Listener {
+    Listener {
+        id: id.to_owned(),
+        address: address.to_string(),
+        protocol,
+        tls_bundle_ids: if protocol == ListenerProtocol::Https {
+            vec!["tls".to_owned()]
+        } else {
+            Vec::new()
+        },
+        routes: vec![Route {
+            id: format!("{id}-route"),
+            match_ast: MatchAST::PathPrefix {
+                value: "/".to_owned(),
+            },
+            action: RouteAction::Forward {
+                cluster_id: "app".to_owned(),
+                rewrite_path: None,
+            },
+            filter_ids: Vec::new(),
+            metadata: Metadata::default(),
+        }],
+        metadata: Metadata::default(),
+    }
+}
+
+fn lds_ir(version: &str, listeners: Vec<Listener>, upstream: std::net::SocketAddr) -> CompiledIR {
+    CompiledIR {
+        version: version.to_owned(),
+        listeners,
+        clusters: vec![Cluster {
+            id: "app".to_owned(),
+            endpoints: vec![Endpoint {
+                address: upstream.to_string(),
+                weight: 1,
+            }],
+            protocol: ClusterProtocol::Http1,
+            load_balancing: LoadBalancingPolicy::RoundRobin,
+            connect_timeout_ms: Some(1_000),
+            metadata: Metadata::default(),
+        }],
+        filters: Vec::new(),
+        tls_bundles: BTreeMap::new(),
+        secrets: BTreeMap::new(),
+        metadata: Metadata::default(),
+    }
+}
+
+struct LdsHarness {
+    runtime: ProxyRuntime,
+    manager: DynamicListenerManager,
+    commands: mpsc::UnboundedSender<SyncResponse>,
+    events: mpsc::UnboundedReceiver<MockEvent>,
+    shutdown: tokio::sync::watch::Sender<bool>,
+    sync_task: JoinHandle<()>,
+    grpc_task: JoinHandle<()>,
+}
+
+async fn start_lds_harness(initial_ir: CompiledIR) -> LdsHarness {
+    let runtime = ProxyRuntime::new();
+    let manager = DynamicListenerManager::new(runtime.clone(), Arc::new(ServerConf::default()));
+    let (command_tx, command_rx) = mpsc::unbounded_channel();
+    let (event_tx, event_rx) = mpsc::unbounded_channel();
+    let mock = MockConfigSync {
+        initial: snapshot(initial_ir),
+        commands: Arc::new(Mutex::new(Some(command_rx))),
+        events: event_tx,
+    };
+    let grpc_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let grpc_address = grpc_listener.local_addr().unwrap();
+    let grpc_task = tokio::spawn(async move {
+        tonic::transport::Server::builder()
+            .add_service(ConfigSyncServer::new(mock))
+            .serve_with_incoming(TcpListenerStream::new(grpc_listener))
+            .await
+            .unwrap();
+    });
+
+    let mut config = ConfigSyncConfig::new(format!("tcp://{grpc_address}"), "lds-integration-test");
+    config.reconnect_min = Duration::from_millis(20);
+    config.reconnect_max = Duration::from_millis(100);
+    let syncer = ConfigSyncer::with_listener_manager(runtime.clone(), config, manager.clone());
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let sync_task = tokio::spawn(async move {
+        syncer.run(shutdown_rx).await;
+    });
+    LdsHarness {
+        runtime,
+        manager,
+        commands: command_tx,
+        events: event_rx,
+        shutdown: shutdown_tx,
+        sync_task,
+        grpc_task,
+    }
+}
+
+impl LdsHarness {
+    async fn stop(self) {
+        let _ = self.shutdown.send(true);
+        let _ = timeout(Duration::from_secs(2), self.sync_task).await;
+        self.manager.shutdown_all().await;
+        self.grpc_task.abort();
+    }
+}
+
+async fn wait_for_body(
+    address: std::net::SocketAddr,
+    path: &str,
+    expected: &str,
+) -> (String, String) {
+    timeout(Duration::from_secs(10), async {
+        loop {
+            if let Ok(response) = try_http_get(address, path).await
+                && response.1 == expected
+                && response.0.starts_with("HTTP/1.1 200")
+            {
+                return response;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for proxied response")
+}
+
+async fn try_http_get(
+    address: std::net::SocketAddr,
+    path: &str,
+) -> Result<(String, String), std::io::Error> {
+    let mut stream = TcpStream::connect(address).await?;
+    stream
+        .write_all(
+            format!("GET {path} HTTP/1.1\r\nHost: app.example.com\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
+        .await?;
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).await?;
+    let response = String::from_utf8(response)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+    let (headers, body) = response
+        .split_once("\r\n\r\n")
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid HTTP"))?;
+    Ok((headers.to_owned(), body.to_owned()))
+}
+
+async fn available_address() -> std::net::SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    drop(listener);
+    address
+}
+
+async fn https_get(address: std::net::SocketAddr) -> (String, String) {
+    tokio::task::spawn_blocking(move || {
+        let mut builder = SslConnector::builder(SslMethod::tls()).unwrap();
+        builder.set_verify(SslVerifyMode::NONE);
+        let connector = builder.build();
+        let tcp = std::net::TcpStream::connect(address).unwrap();
+        let mut stream = connector.connect("tls.example.com", tcp).unwrap();
+        stream
+            .write_all(b"GET /tls HTTP/1.1\r\nHost: tls.example.com\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).unwrap();
+        let response = String::from_utf8(response).unwrap();
+        let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+        (headers.to_owned(), body.to_owned())
+    })
+    .await
+    .unwrap()
+}
+
 async fn wait_for_request(
     events: &mut mpsc::UnboundedReceiver<MockEvent>,
     expected_hash: &str,
@@ -442,6 +621,178 @@ async fn grpc_snapshot_push_forwards_hot_updates_and_nacks_bad_config() {
     grpc_task.abort();
     upstream_one_task.abort();
     upstream_two_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dynamic_listener_binds_after_zero_port_cold_start_and_acks() {
+    let (upstream, _requests, upstream_task) = spawn_upstream("lds-cold").await;
+    let port = available_address().await;
+    let ir = lds_ir(
+        "cold-v1",
+        vec![listener("public", port, ListenerProtocol::Http)],
+        upstream,
+    );
+    let hash = compute_hash(&ir);
+    let mut harness = start_lds_harness(ir).await;
+
+    wait_for_request(&mut harness.events, &hash, true).await;
+    let (headers, body) = wait_for_body(port, "/cold", "lds-cold:/cold").await;
+    assert!(headers.starts_with("HTTP/1.1 200"));
+    assert_eq!(body, "lds-cold:/cold");
+    assert_eq!(harness.manager.active_listener_count().await, 1);
+    assert_eq!(harness.runtime.snapshot().snapshot_hash(), hash);
+
+    harness.stop().await;
+    upstream_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dynamic_listener_adds_and_removes_ports_without_restarting_kept_port() {
+    let (upstream, _requests, upstream_task) = spawn_upstream("lds-dynamic").await;
+    let port_one = available_address().await;
+    let port_two = available_address().await;
+    let initial = lds_ir(
+        "dynamic-v1",
+        vec![listener("one", port_one, ListenerProtocol::Http)],
+        upstream,
+    );
+    let initial_hash = compute_hash(&initial);
+    let mut harness = start_lds_harness(initial).await;
+    wait_for_request(&mut harness.events, &initial_hash, true).await;
+    wait_for_body(port_one, "/before-add", "lds-dynamic:/before-add").await;
+
+    let added = lds_ir(
+        "dynamic-v2",
+        vec![
+            listener("one", port_one, ListenerProtocol::Http),
+            listener("two", port_two, ListenerProtocol::Http),
+        ],
+        upstream,
+    );
+    let added_hash = compute_hash(&added);
+    harness.commands.send(snapshot(added)).unwrap();
+    wait_for_request(&mut harness.events, &added_hash, true).await;
+    wait_for_body(port_one, "/kept", "lds-dynamic:/kept").await;
+    wait_for_body(port_two, "/added", "lds-dynamic:/added").await;
+
+    let removed = lds_ir(
+        "dynamic-v3",
+        vec![listener("two", port_two, ListenerProtocol::Http)],
+        upstream,
+    );
+    let removed_hash = compute_hash(&removed);
+    harness.commands.send(snapshot(removed)).unwrap();
+    wait_for_request(&mut harness.events, &removed_hash, true).await;
+    assert!(
+        TcpStream::connect(port_one).await.is_err(),
+        "removed listener port must be released before Ack"
+    );
+    wait_for_body(port_two, "/still-here", "lds-dynamic:/still-here").await;
+
+    harness.stop().await;
+    upstream_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dynamic_listener_bind_conflict_nacks_and_preserves_old_generation() {
+    let (upstream, _requests, upstream_task) = spawn_upstream("lds-rollback").await;
+    let port_one = available_address().await;
+    let port_two = available_address().await;
+    let initial = lds_ir(
+        "rollback-v1",
+        vec![listener("one", port_one, ListenerProtocol::Http)],
+        upstream,
+    );
+    let initial_hash = compute_hash(&initial);
+    let mut harness = start_lds_harness(initial).await;
+    wait_for_request(&mut harness.events, &initial_hash, true).await;
+
+    let healthy = lds_ir(
+        "rollback-v2",
+        vec![
+            listener("one", port_one, ListenerProtocol::Http),
+            listener("two", port_two, ListenerProtocol::Http),
+        ],
+        upstream,
+    );
+    let healthy_hash = compute_hash(&healthy);
+    harness.commands.send(snapshot(healthy)).unwrap();
+    wait_for_request(&mut harness.events, &healthy_hash, true).await;
+    wait_for_body(
+        port_two,
+        "/before-conflict",
+        "lds-rollback:/before-conflict",
+    )
+    .await;
+
+    let blocked = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let blocked_port = blocked.local_addr().unwrap();
+    let conflicting = lds_ir(
+        "rollback-v3",
+        vec![
+            listener("two", port_two, ListenerProtocol::Http),
+            listener("three", blocked_port, ListenerProtocol::Http),
+        ],
+        upstream,
+    );
+    let conflicting_hash = compute_hash(&conflicting);
+    harness.commands.send(snapshot(conflicting)).unwrap();
+    wait_for_request(&mut harness.events, &conflicting_hash, false).await;
+
+    assert_eq!(harness.runtime.snapshot().snapshot_hash(), healthy_hash);
+    wait_for_body(port_two, "/after-nack", "lds-rollback:/after-nack").await;
+    wait_for_body(port_one, "/old-one", "lds-rollback:/old-one").await;
+    drop(blocked);
+
+    harness.stop().await;
+    upstream_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dynamic_listener_adds_https_and_selects_sni_certificate() {
+    let (upstream, _requests, upstream_task) = spawn_upstream("lds-tls").await;
+    let http_port = available_address().await;
+    let https_port = available_address().await;
+    let initial = lds_ir(
+        "tls-v1",
+        vec![listener("http", http_port, ListenerProtocol::Http)],
+        upstream,
+    );
+    let initial_hash = compute_hash(&initial);
+    let mut harness = start_lds_harness(initial).await;
+    wait_for_request(&mut harness.events, &initial_hash, true).await;
+
+    let (certificate, private_key) = test_certificate("tls.example.com");
+    let mut tls_ir = lds_ir(
+        "tls-v2",
+        vec![
+            listener("http", http_port, ListenerProtocol::Http),
+            listener("https", https_port, ListenerProtocol::Https),
+        ],
+        upstream,
+    );
+    tls_ir.tls_bundles.insert(
+        "tls".to_owned(),
+        TlsBundle {
+            certificate_chain: SecretBytes::new(certificate),
+            private_key: SecretBytes::new(private_key),
+            ca_bundle: None,
+            domains: vec!["tls.example.com".to_owned()],
+            is_default: true,
+        },
+    );
+    let tls_hash = compute_hash(&tls_ir);
+    harness.commands.send(snapshot(tls_ir)).unwrap();
+    wait_for_request(&mut harness.events, &tls_hash, true).await;
+
+    let (headers, body) = timeout(Duration::from_secs(10), https_get(https_port))
+        .await
+        .expect("HTTPS request deadline");
+    assert!(headers.starts_with("HTTP/1.1 200"), "{headers:?}");
+    assert_eq!(body, "lds-tls:/tls");
+
+    harness.stop().await;
+    upstream_task.abort();
 }
 
 #[tokio::test]

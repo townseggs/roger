@@ -2,6 +2,7 @@
 
 use std::{
     collections::BTreeSet,
+    sync::Arc,
     sync::mpsc as std_mpsc,
     thread::{self, JoinHandle},
     time::Duration,
@@ -9,16 +10,12 @@ use std::{
 
 use pingora::{
     lb::{HealthCheckService, health_check::TcpHealthCheck},
-    listeners::tls::TlsSettings,
-    proxy::http_proxy_service_with_name,
     server::Server,
     services::background::background_service,
 };
 use roger_ir::{CompiledIR, ListenerProtocol};
 
-use crate::{
-    ConfigSyncConfig, ConfigSyncer, DataPlaneError, DynamicProxy, DynamicTls, ProxyRuntime,
-};
+use crate::{ConfigSyncConfig, ConfigSyncer, DataPlaneError, DynamicListenerManager, ProxyRuntime};
 
 /// A listener bound before the first dynamic snapshot is available.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -104,10 +101,7 @@ impl DataPlane {
         }
 
         let syncer = ConfigSyncer::new(self.runtime.clone(), self.config.sync.clone());
-        let may_start_without_listener = !self.config.static_listeners.is_empty();
-        syncer
-            .bootstrap_with_listener_requirement(!may_start_without_listener)
-            .await?;
+        syncer.bootstrap_with_listener_requirement(false).await?;
 
         let listeners = if self.runtime.snapshot().has_listeners() {
             self.runtime
@@ -122,18 +116,11 @@ impl DataPlane {
         } else {
             self.config.static_listeners.clone()
         };
-        if listeners.is_empty() {
-            return Err(DataPlaneError::NoInitialConfiguration(
-                "snapshot contains no HTTP or HTTPS listeners and no static listeners are configured"
-                    .to_owned(),
-            ));
-        }
         validate_listeners(&listeners)?;
 
         Ok(PreparedDataPlane {
             runtime: self.runtime,
             config: self.config,
-            syncer,
             listeners,
         })
     }
@@ -195,7 +182,6 @@ impl DataPlane {
 pub struct PreparedDataPlane {
     runtime: ProxyRuntime,
     config: DataPlaneConfig,
-    syncer: ConfigSyncer,
     listeners: Vec<StaticListenerConfig>,
 }
 
@@ -246,36 +232,21 @@ impl PreparedDataPlane {
         let mut server = Server::new(None)?;
         server.bootstrap();
 
-        let mut proxy_service = http_proxy_service_with_name(
-            &server.configuration,
-            DynamicProxy::new(self.runtime.clone()),
-            &self.config.service_name,
+        let listener_manager =
+            DynamicListenerManager::new(self.runtime.clone(), Arc::clone(&server.configuration));
+        let syncer = ConfigSyncer::with_listener_manager(
+            self.runtime.clone(),
+            self.config.sync.clone(),
+            listener_manager.clone(),
         );
-        for listener in &self.listeners {
-            match listener.protocol {
-                ListenerProtocol::Http => proxy_service.add_tcp(&listener.address),
-                ListenerProtocol::Https => {
-                    let tls = DynamicTls::new(&listener.id, self.runtime.state_handle());
-                    let mut settings = TlsSettings::with_callbacks(Box::new(tls))?;
-                    settings.enable_h2();
-                    proxy_service.add_tls_with_settings(&listener.address, None, settings);
-                }
-                ListenerProtocol::Tcp | ListenerProtocol::TcpTls => {
-                    return Err(DataPlaneError::InvalidListener(format!(
-                        "listener `{}` uses unsupported raw TCP",
-                        listener.id
-                    )));
-                }
-            }
-        }
-        server.add_service(proxy_service);
 
         let health_registry = self.runtime.health_registry();
         health_registry.set_health_check(TcpHealthCheck::new());
         let mut health = HealthCheckService::new(health_registry);
         health.health_check_frequency = Some(self.config.health_check_frequency);
+        server.add_service(background_service("roger-lds", listener_manager));
         server.add_service(background_service("roger-health-check", health));
-        server.add_service(background_service("roger-config-sync", self.syncer.clone()));
+        server.add_service(background_service("roger-config-sync", syncer));
         Ok(server)
     }
 }

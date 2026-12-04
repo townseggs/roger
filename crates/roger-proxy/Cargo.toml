@@ -38,8 +38,9 @@ vendored-openssl = ["dep:openssl"]
 
 [dev-dependencies]
 openssl = "0.10.82"
-roger-proto = { workspace = true, features = ["client", "server"] }
+roger-proto = { workspace = true, default-features = false, features = ["client", "server"] }
 tempfile = "3.24.0"
+tonic = { workspace = true, features = ["codegen", "prost", "router", "transport"] }
 
 [lints]
 workspace = true

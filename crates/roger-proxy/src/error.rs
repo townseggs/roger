@@ -47,6 +47,38 @@ pub enum BuildError {
     Validation(#[from] roger_ir::ValidationError),
 }
 
+/// Dynamic listener reconciliation failure.
+#[derive(Debug, Error)]
+pub enum ListenerError {
+    /// The candidate configuration could not be compiled.
+    #[error(transparent)]
+    Build(#[from] BuildError),
+    /// A listener port could not be bound.
+    #[error("failed to bind listener `{listener}` on {address}: {source}")]
+    Bind {
+        /// Listener ID.
+        listener: String,
+        /// Requested socket address.
+        address: std::net::SocketAddr,
+        /// Underlying bind error.
+        source: io::Error,
+    },
+    /// TLS listener setup failed.
+    #[error("failed to set up TLS listener `{listener}`: {message}")]
+    Tls {
+        /// Listener ID.
+        listener: String,
+        /// TLS setup diagnostic.
+        message: String,
+    },
+    /// Two listeners requested the same socket address.
+    #[error("duplicate listener address `{address}`")]
+    DuplicateAddress {
+        /// Duplicated socket address.
+        address: std::net::SocketAddr,
+    },
+}
+
 /// Snapshot synchronization failure.
 #[derive(Debug, Error)]
 pub enum SyncError {
@@ -70,6 +102,9 @@ pub enum SyncError {
     /// A snapshot failed data-plane compilation.
     #[error(transparent)]
     Build(#[from] BuildError),
+    /// Dynamic listener reconciliation failed.
+    #[error(transparent)]
+    Listener(#[from] ListenerError),
     /// The cached snapshot failed IR validation.
     #[error(transparent)]
     Validation(#[from] roger_ir::ValidationError),

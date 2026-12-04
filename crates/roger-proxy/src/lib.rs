@@ -6,6 +6,7 @@
 //! generation.
 
 mod error;
+mod listeners;
 mod matcher;
 mod proxy;
 mod runtime;
@@ -13,7 +14,8 @@ mod service;
 mod sync;
 mod tls;
 
-pub use error::{BuildError, DataPlaneError, SyncError};
+pub use error::{BuildError, DataPlaneError, ListenerError, SyncError};
+pub use listeners::DynamicListenerManager;
 pub use matcher::{MatchRequest, Matcher};
 pub use proxy::{DynamicProxy, RequestContext};
 pub use roger_ir::CompiledIR;

@@ -27,7 +27,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::{Channel, Endpoint};
 use tower::service_fn;
 
-use crate::{CachedSnapshot, ProxyRuntime, SyncError};
+use crate::{CachedSnapshot, DynamicListenerManager, ProxyRuntime, SyncError};
 
 /// Configuration for the control-plane snapshot stream.
 #[derive(Debug, Clone)]
@@ -67,6 +67,7 @@ impl ConfigSyncConfig {
 #[derive(Clone)]
 pub struct ConfigSyncer {
     runtime: ProxyRuntime,
+    listener_manager: Option<DynamicListenerManager>,
     config: ConfigSyncConfig,
     cache_writer: Arc<OnceLock<CacheWriter>>,
 }
@@ -87,6 +88,21 @@ impl ConfigSyncer {
     pub fn new(runtime: ProxyRuntime, config: ConfigSyncConfig) -> Self {
         Self {
             runtime,
+            listener_manager: None,
+            config,
+            cache_writer: Arc::new(OnceLock::new()),
+        }
+    }
+
+    /// Creates a sync client that applies snapshots through dynamic LDS.
+    pub fn with_listener_manager(
+        runtime: ProxyRuntime,
+        config: ConfigSyncConfig,
+        listener_manager: DynamicListenerManager,
+    ) -> Self {
+        Self {
+            runtime,
+            listener_manager: Some(listener_manager),
             config,
             cache_writer: Arc::new(OnceLock::new()),
         }
@@ -311,16 +327,22 @@ impl ConfigSyncer {
                 computed,
             });
         }
-        self.runtime
-            .apply_ir(ir.clone(), snapshot.hash.clone())
-            .await?;
+        if let Some(listener_manager) = &self.listener_manager {
+            listener_manager
+                .reconcile_ir(ir.clone(), snapshot.hash.clone())
+                .await?;
+        } else {
+            self.runtime
+                .apply_ir(ir.clone(), snapshot.hash.clone())
+                .await?;
+        }
 
         if let Some(writer) = self.cache_writer.get() {
             writer.enqueue(CachedSnapshot::new(ir, snapshot.hash));
-        } else if let Some(path) = &self.config.cache_path {
-            if let Err(error) = CachedSnapshot::new(ir, snapshot.hash).write(path).await {
-                log::error!("failed to persist bootstrap snapshot cache: {error}");
-            }
+        } else if let Some(path) = &self.config.cache_path
+            && let Err(error) = CachedSnapshot::new(ir, snapshot.hash).write(path).await
+        {
+            log::error!("failed to persist bootstrap snapshot cache: {error}");
         }
         Ok(())
     }
@@ -342,12 +364,11 @@ impl ConfigSyncer {
 impl BackgroundService for ConfigSyncer {
     async fn start(&self, mut shutdown: ShutdownWatch) {
         self.ensure_cache_writer();
-        if let Some(cache_path) = &self.config.cache_path {
-            if !self.runtime.snapshot().has_listeners() {
-                if let Err(error) = self.runtime.load_cache(cache_path).await {
-                    log::warn!("failed to load snapshot cache: {error}");
-                }
-            }
+        if let Some(cache_path) = &self.config.cache_path
+            && !self.runtime.snapshot().has_listeners()
+            && let Err(error) = self.runtime.load_cache(cache_path).await
+        {
+            log::warn!("failed to load snapshot cache: {error}");
         }
 
         let mut attempt = 0;
