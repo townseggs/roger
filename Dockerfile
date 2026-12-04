@@ -14,7 +14,8 @@ RUN apk add --no-cache \
         protobuf \
         protobuf-dev
 
-ENV RUSTFLAGS="-C target-feature=+crt-static"
+ENV CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C target-feature=+crt-static" \
+    CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C target-feature=+crt-static"
 
 WORKDIR /src
 COPY . .
@@ -25,27 +26,30 @@ FROM builder AS control-build
 RUN --mount=type=cache,id=roger-musl-cargo-registry,target=/usr/local/cargo/registry \
     --mount=type=cache,id=roger-musl-cargo-git,target=/usr/local/cargo/git \
     --mount=type=cache,id=roger-musl-target-control,target=/src/target \
-    cargo build --release --locked -p roger-cli \
+    target="$(rustc -vV | awk '/^host: / { print $2 }')" \
+    && cargo build --release --locked --target "${target}" -p roger-cli \
         --no-default-features --features control,mimalloc \
-    && install -D target/release/roger /out/roger \
+    && install -D "target/${target}/release/roger" /out/roger \
     && ! readelf -l /out/roger | grep -q INTERP
 
 FROM builder AS proxy-build
 RUN --mount=type=cache,id=roger-musl-cargo-registry,target=/usr/local/cargo/registry \
     --mount=type=cache,id=roger-musl-cargo-git,target=/usr/local/cargo/git \
     --mount=type=cache,id=roger-musl-target-proxy,target=/src/target \
-    cargo build --release --locked -p roger-cli \
+    target="$(rustc -vV | awk '/^host: / { print $2 }')" \
+    && cargo build --release --locked --target "${target}" -p roger-cli \
         --no-default-features --features proxy,vendored-openssl,mimalloc \
-    && install -D target/release/roger /out/roger \
+    && install -D "target/${target}/release/roger" /out/roger \
     && ! readelf -l /out/roger | grep -q INTERP
 
 FROM builder AS standalone-build
 RUN --mount=type=cache,id=roger-musl-cargo-registry,target=/usr/local/cargo/registry \
     --mount=type=cache,id=roger-musl-cargo-git,target=/usr/local/cargo/git \
     --mount=type=cache,id=roger-musl-target-standalone,target=/src/target \
-    cargo build --release --locked -p roger-cli \
+    target="$(rustc -vV | awk '/^host: / { print $2 }')" \
+    && cargo build --release --locked --target "${target}" -p roger-cli \
         --no-default-features --features control,proxy,vendored-openssl,mimalloc \
-    && install -D target/release/roger /out/roger \
+    && install -D "target/${target}/release/roger" /out/roger \
     && ! readelf -l /out/roger | grep -q INTERP
 
 FROM alpine:3.21 AS control
