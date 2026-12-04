@@ -27,8 +27,8 @@ use tokio::{
 };
 
 use crate::{
-    BuildOutcome, DynamicProxy, DynamicTls, ListenerError, ProxyRuntime, RuntimeState,
-    runtime::ListenerSpec,
+    AccessLogConfig, BuildOutcome, DynamicProxy, DynamicTls, ListenerError, ProxyRuntime,
+    RuntimeState, runtime::ListenerSpec,
 };
 
 /// Owns the shared Pingora proxy core and all dynamically bound listeners.
@@ -79,7 +79,19 @@ struct TlsRuntime {
 impl DynamicListenerManager {
     /// Creates a manager with an initialized shared [`HttpProxy`] core.
     pub fn new(runtime: ProxyRuntime, server_conf: Arc<ServerConf>) -> Self {
-        let mut proxy = HttpProxy::new(DynamicProxy::new(runtime.clone()), server_conf);
+        Self::with_access_log(runtime, server_conf, AccessLogConfig::default())
+    }
+
+    /// Creates a manager with explicit access-log configuration.
+    pub fn with_access_log(
+        runtime: ProxyRuntime,
+        server_conf: Arc<ServerConf>,
+        access_log: AccessLogConfig,
+    ) -> Self {
+        let mut proxy = HttpProxy::new(
+            DynamicProxy::with_access_log(runtime.clone(), access_log),
+            server_conf,
+        );
         proxy.handle_init_modules();
         Self {
             inner: Arc::new(ManagerInner {

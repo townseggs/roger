@@ -16,7 +16,10 @@ use pingora::{
 };
 use roger_ir::{CompiledIR, ListenerProtocol};
 
-use crate::{ConfigSyncConfig, ConfigSyncer, DataPlaneError, DynamicListenerManager, ProxyRuntime};
+use crate::{
+    AccessLogConfig, ConfigSyncConfig, ConfigSyncer, DataPlaneError, DynamicListenerManager,
+    ProxyRuntime,
+};
 
 /// A listener bound before the first dynamic snapshot is available.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -91,6 +94,8 @@ pub struct DataPlaneConfig {
     pub sync: ConfigSyncConfig,
     /// Pingora engine settings (CLI overrides > YAML file > defaults).
     pub engine: PingoraEngineConfig,
+    /// Per-request access-log configuration.
+    pub access_log: AccessLogConfig,
     /// An optional embedded initial configuration.
     pub initial_ir: Option<CompiledIR>,
     /// Listeners available before the first snapshot. When present, the data
@@ -108,6 +113,7 @@ impl DataPlaneConfig {
         Self {
             sync,
             engine: PingoraEngineConfig::default(),
+            access_log: AccessLogConfig::default(),
             initial_ir: None,
             static_listeners: Vec::new(),
             service_name: "roger-dataplane".to_owned(),
@@ -277,8 +283,11 @@ impl PreparedDataPlane {
         let mut server = Server::new_with_opt_and_conf(None, conf);
         server.bootstrap();
 
-        let listener_manager =
-            DynamicListenerManager::new(self.runtime.clone(), Arc::clone(&server.configuration));
+        let listener_manager = DynamicListenerManager::with_access_log(
+            self.runtime.clone(),
+            Arc::clone(&server.configuration),
+            self.config.access_log,
+        );
         let syncer = ConfigSyncer::with_listener_manager(
             self.runtime.clone(),
             self.config.sync.clone(),

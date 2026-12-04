@@ -1,6 +1,6 @@
 //! Pingora `ProxyHttp` implementation for Roger routes.
 
-use std::{collections::BTreeSet, net::IpAddr, sync::Arc};
+use std::{collections::BTreeSet, net::IpAddr, sync::Arc, time::Instant};
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -24,6 +24,34 @@ use crate::{
     },
 };
 
+/// Access-log output format.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum AccessLogFormat {
+    /// Human-readable key=value log line.
+    #[default]
+    Text,
+    /// Single-line JSON object.
+    Json,
+}
+
+/// Access-log configuration for [`DynamicProxy`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AccessLogConfig {
+    /// Whether per-request access logs are emitted.
+    pub enabled: bool,
+    /// Output encoding format.
+    pub format: AccessLogFormat,
+}
+
+impl Default for AccessLogConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            format: AccessLogFormat::Text,
+        }
+    }
+}
+
 /// Per-request routing generation, selection state, and retry exclusions.
 #[derive(Default)]
 pub struct RequestContext {
@@ -34,6 +62,8 @@ pub struct RequestContext {
     attempted_backends: BTreeSet<String>,
     connection: Option<ConnectionToken>,
     retries: usize,
+    started_at: Option<Instant>,
+    upstream: Option<String>,
 }
 
 impl RequestContext {
@@ -52,12 +82,21 @@ impl RequestContext {
 #[derive(Debug, Clone)]
 pub struct DynamicProxy {
     runtime: ProxyRuntime,
+    access_log: AccessLogConfig,
 }
 
 impl DynamicProxy {
     /// Creates a proxy that observes the supplied runtime.
     pub fn new(runtime: ProxyRuntime) -> Self {
-        Self { runtime }
+        Self::with_access_log(runtime, AccessLogConfig::default())
+    }
+
+    /// Creates a proxy with explicit access-log configuration.
+    pub fn with_access_log(runtime: ProxyRuntime, access_log: AccessLogConfig) -> Self {
+        Self {
+            runtime,
+            access_log,
+        }
     }
 }
 
@@ -66,7 +105,10 @@ impl ProxyHttp for DynamicProxy {
     type CTX = RequestContext;
 
     fn new_ctx(&self) -> Self::CTX {
-        RequestContext::default()
+        RequestContext {
+            started_at: Some(Instant::now()),
+            ..RequestContext::default()
+        }
     }
 
     async fn request_filter(&self, session: &mut Session, ctx: &mut Self::CTX) -> Result<bool> {
@@ -207,6 +249,7 @@ impl ProxyHttp for DynamicProxy {
             .as_inet()
             .ok_or_else(|| proxy_status(502, "selected upstream is not an IP socket"))?;
         ctx.attempted_backends.insert(address.to_string());
+        ctx.upstream = Some(address.to_string());
         ctx.connection = connection;
         ctx.cluster = Some(Arc::clone(cluster));
 
@@ -277,10 +320,16 @@ impl ProxyHttp for DynamicProxy {
         error
     }
 
-    async fn logging(&self, _session: &mut Session, _error: Option<&Error>, ctx: &mut Self::CTX) {
+    async fn logging(&self, session: &mut Session, error: Option<&Error>, ctx: &mut Self::CTX) {
         if let Some(connection) = ctx.connection.take() {
             connection.release();
         }
+        if !self.access_log.enabled {
+            return;
+        }
+        let record = AccessLogRecord::from_session(session, error, ctx);
+        let line = record.format(self.access_log.format);
+        log::info!(target: "roger::access", "{line}");
     }
 }
 
@@ -456,4 +505,118 @@ fn proxy_status(code: u16, message: &str) -> Box<Error> {
 
 fn into_proxy_error(error: impl std::fmt::Display) -> Box<Error> {
     Error::explain(ErrorType::InternalError, error.to_string())
+}
+
+#[derive(Debug, serde::Serialize)]
+struct AccessLogRecord {
+    client: String,
+    method: String,
+    host: String,
+    uri: String,
+    status: u16,
+    bytes: usize,
+    latency_ms: u64,
+    listener: Option<String>,
+    route: Option<String>,
+    upstream: Option<String>,
+    error: Option<String>,
+}
+
+impl AccessLogRecord {
+    fn from_session(session: &Session, error: Option<&Error>, ctx: &RequestContext) -> Self {
+        let request = session.req_header();
+        let client = session
+            .client_addr()
+            .and_then(|address| address.as_inet())
+            .map(|address| address.ip().to_string())
+            .unwrap_or_else(|| "-".to_owned());
+        let host = request_host(request).unwrap_or_else(|| "-".to_owned());
+        let status = session
+            .response_written()
+            .map(|response| response.status.as_u16())
+            .unwrap_or(0);
+        let latency_ms = ctx
+            .started_at
+            .map(|started| u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX))
+            .unwrap_or(0);
+        Self {
+            client,
+            method: request.method.as_str().to_owned(),
+            host,
+            uri: request.uri.to_string(),
+            status,
+            bytes: session.body_bytes_sent(),
+            latency_ms,
+            listener: ctx.listener_id().map(str::to_owned),
+            route: ctx.route_id().map(str::to_owned),
+            upstream: ctx.upstream.clone(),
+            error: error.map(ToString::to_string),
+        }
+    }
+
+    fn format(&self, format: AccessLogFormat) -> String {
+        match format {
+            AccessLogFormat::Text => {
+                let mut line = format!(
+                    "client={} method={} host={} uri={} status={} bytes={} latency_ms={} listener={} route={} upstream={}",
+                    self.client,
+                    self.method,
+                    self.host,
+                    self.uri,
+                    self.status,
+                    self.bytes,
+                    self.latency_ms,
+                    self.listener.as_deref().unwrap_or("-"),
+                    self.route.as_deref().unwrap_or("-"),
+                    self.upstream.as_deref().unwrap_or("-"),
+                );
+                if let Some(error) = &self.error {
+                    line.push_str(" error=");
+                    line.push_str(&serde_json::to_string(error).unwrap_or_else(|_| error.clone()));
+                }
+                line
+            }
+            AccessLogFormat::Json => {
+                serde_json::to_string(self).unwrap_or_else(|_| "{}".to_owned())
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AccessLogFormat, AccessLogRecord};
+
+    fn sample_record() -> AccessLogRecord {
+        AccessLogRecord {
+            client: "192.168.31.10".to_owned(),
+            method: "GET".to_owned(),
+            host: "fn.nuc.ac.cn".to_owned(),
+            uri: "/api?x=1".to_owned(),
+            status: 200,
+            bytes: 1024,
+            latency_ms: 4,
+            listener: Some("web".to_owned()),
+            route: Some("to-5666@file".to_owned()),
+            upstream: Some("127.0.0.1:5666".to_owned()),
+            error: None,
+        }
+    }
+
+    #[test]
+    fn formats_text_and_json_access_logs() {
+        let record = sample_record();
+        let text = record.format(AccessLogFormat::Text);
+        assert!(text.contains("client=192.168.31.10"));
+        assert!(text.contains("method=GET"));
+        assert!(text.contains("host=fn.nuc.ac.cn"));
+        assert!(text.contains("status=200"));
+        assert!(text.contains("upstream=127.0.0.1:5666"));
+
+        let json: serde_json::Value =
+            serde_json::from_str(&record.format(AccessLogFormat::Json)).unwrap();
+        assert_eq!(json["client"], "192.168.31.10");
+        assert_eq!(json["status"], 200);
+        assert_eq!(json["route"], "to-5666@file");
+    }
 }

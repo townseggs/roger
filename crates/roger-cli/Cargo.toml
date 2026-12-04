@@ -20,6 +20,7 @@ roger-provider-file = { workspace = true, optional = true }
 roger-proxy = { workspace = true, optional = true }
 thiserror.workspace = true
 tokio = { version = "1.54.1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [features]
 default = ["control", "proxy"]

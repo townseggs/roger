@@ -5,7 +5,7 @@ use std::{fmt, net::SocketAddr, path::PathBuf, str::FromStr, sync::Arc, time::Du
 #[cfg(feature = "control")]
 use std::net::IpAddr;
 
-#[cfg(feature = "control")]
+#[cfg(any(feature = "control", feature = "proxy"))]
 use clap::ValueEnum;
 use clap::{Args, Parser, Subcommand};
 #[cfg(feature = "control")]
@@ -20,7 +20,10 @@ use roger_provider_docker::{DockerMode, DockerProvider, DockerProviderConfig, Sw
 #[cfg(feature = "control")]
 use roger_provider_file::{FileProvider, FileProviderConfig};
 #[cfg(feature = "proxy")]
-use roger_proxy::{ConfigSyncConfig, DataPlane, DataPlaneConfig, StaticListenerConfig};
+use roger_proxy::{
+    AccessLogConfig, AccessLogFormat, ConfigSyncConfig, DataPlane, DataPlaneConfig,
+    StaticListenerConfig,
+};
 use thiserror::Error;
 use tokio::{
     sync::watch,
@@ -225,6 +228,27 @@ impl ControlArgs {
     }
 }
 
+/// Access-log output format exposed by the CLI.
+#[cfg(feature = "proxy")]
+#[derive(Debug, Clone, Copy, Default, ValueEnum)]
+pub enum AccessLogFormatArg {
+    /// Human-readable key=value log lines.
+    #[default]
+    Text,
+    /// Single-line JSON objects.
+    Json,
+}
+
+#[cfg(feature = "proxy")]
+impl From<AccessLogFormatArg> for AccessLogFormat {
+    fn from(value: AccessLogFormatArg) -> Self {
+        match value {
+            AccessLogFormatArg::Text => Self::Text,
+            AccessLogFormatArg::Json => Self::Json,
+        }
+    }
+}
+
 /// Data-plane process arguments.
 #[cfg(feature = "proxy")]
 #[derive(Debug, Clone, Args)]
@@ -262,6 +286,12 @@ pub struct ProxyArgs {
     /// Override Pingora graceful shutdown grace period in seconds.
     #[arg(long)]
     pub grace_period_seconds: Option<u64>,
+    /// Enable per-request access logging to stdout (pass `--access-log false` to disable).
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    pub access_log: bool,
+    /// Access-log output format.
+    #[arg(long, value_enum, default_value_t)]
+    pub access_log_format: AccessLogFormatArg,
 }
 
 #[cfg(feature = "proxy")]
@@ -280,6 +310,8 @@ impl ProxyArgs {
             threads: self.threads,
             pool_size: self.pool_size,
             grace_period_seconds: self.grace_period_seconds,
+            access_log: self.access_log,
+            access_log_format: self.access_log_format,
         }
     }
 }
@@ -351,6 +383,12 @@ pub struct StandaloneArgs {
     /// Override Pingora graceful shutdown grace period in seconds.
     #[arg(long)]
     pub grace_period_seconds: Option<u64>,
+    /// Enable per-request access logging to stdout (pass `--access-log false` to disable).
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    pub access_log: bool,
+    /// Access-log output format.
+    #[arg(long, value_enum, default_value_t)]
+    pub access_log_format: AccessLogFormatArg,
 }
 
 /// Provider startup configuration passed to the integration hook.
@@ -415,6 +453,10 @@ pub struct ProxyRuntimeConfig {
     pub pool_size: Option<usize>,
     /// Override Pingora graceful shutdown grace period in seconds.
     pub grace_period_seconds: Option<u64>,
+    /// Enable per-request access logging.
+    pub access_log: bool,
+    /// Access-log output format.
+    pub access_log_format: AccessLogFormatArg,
 }
 
 /// Integration seam retained for tests and alternate process composition.
@@ -498,6 +540,10 @@ impl RuntimeHooks for IntegratedRuntimeHooks {
             data_plane.engine.threads = config.threads;
             data_plane.engine.upstream_keepalive_pool_size = config.pool_size;
             data_plane.engine.grace_period_seconds = config.grace_period_seconds;
+            data_plane.access_log = AccessLogConfig {
+                enabled: config.access_log,
+                format: config.access_log_format.into(),
+            };
             data_plane.static_listeners.push(StaticListenerConfig::new(
                 config.listener_id,
                 config.listen.to_string(),
@@ -646,6 +692,8 @@ async fn run_standalone(
         threads: args.threads,
         pool_size: args.pool_size,
         grace_period_seconds: args.grace_period_seconds,
+        access_log: args.access_log,
+        access_log_format: args.access_log_format,
     };
 
     let (snapshot_tx, snapshot_rx) = watch::channel(None);
