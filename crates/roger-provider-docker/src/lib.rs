@@ -31,7 +31,7 @@ use tokio::{
 use tracing::{debug, warn};
 
 use crate::conversion::{
-    DiscoveredWorkload, StandaloneContainer, SwarmSnapshot, build_partial, label_weight,
+    DiscoveredWorkload, StandaloneContainer, SwarmSnapshot, build_partial, parse_workload_groups,
     standalone_endpoint, swarm_endpoints,
 };
 
@@ -67,7 +67,8 @@ pub struct DockerProviderConfig {
     pub mode: DockerMode,
     /// Swarm endpoint selection mode.
     pub swarm_endpoint_mode: SwarmEndpointMode,
-    /// Preferred Docker network. `roger.network` overrides this per workload.
+    /// Preferred Docker network. `roger.network` sets a container default and
+    /// `roger.<name>.network` overrides it for one workload group.
     pub network: Option<String>,
     /// Prefer a published host-port binding over the container/task IP.
     pub use_bind_port_ip: bool,
@@ -174,19 +175,14 @@ impl DockerProvider {
             let Some(container) = StandaloneContainer::from_inspect(inspected, &id) else {
                 continue;
             };
-            let labels = container.labels.clone();
-            if let Some(address) = standalone_endpoint(&container, &self.config, &labels) {
-                let Some(weight) = label_weight(&labels) else {
-                    warn!(
-                        container = %container.name,
-                        value = ?labels.get("roger.weight"),
-                        "invalid roger.weight; ignoring Docker container"
-                    );
+            for group in parse_workload_groups(&container.labels) {
+                let Some(address) = standalone_endpoint(&container, &self.config, &group) else {
                     continue;
                 };
+                let weight = group.weight;
                 workloads.push(DiscoveredWorkload {
-                    name: container.name,
-                    labels,
+                    container_name: container.name.clone(),
+                    group,
                     endpoints: vec![roger_ir::Endpoint { address, weight }],
                 });
             }
@@ -225,15 +221,19 @@ impl DockerProvider {
             }
         }
 
-        let workloads = snapshot
-            .services
-            .iter()
-            .map(|service| DiscoveredWorkload {
-                name: service.name.clone(),
-                labels: service.labels.clone(),
-                endpoints: swarm_endpoints(&snapshot, service, &service.labels, &self.config),
-            })
-            .collect();
+        let mut workloads = Vec::new();
+        for service in &snapshot.services {
+            for group in parse_workload_groups(&service.labels) {
+                let endpoints = swarm_endpoints(&snapshot, service, &group, &self.config);
+                if !endpoints.is_empty() {
+                    workloads.push(DiscoveredWorkload {
+                        container_name: service.name.clone(),
+                        group,
+                        endpoints,
+                    });
+                }
+            }
+        }
 
         Ok(build_partial(
             &self.config,
