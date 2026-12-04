@@ -25,7 +25,8 @@ pub use runtime::{
     build_runtime_state,
 };
 pub use service::{
-    DataPlane, DataPlaneConfig, DataPlaneHandle, PreparedDataPlane, StaticListenerConfig,
+    DataPlane, DataPlaneConfig, DataPlaneHandle, PingoraEngineConfig, PreparedDataPlane,
+    StaticListenerConfig,
 };
 pub use sync::{ConfigSyncConfig, ConfigSyncer};
 pub use tls::{DynamicTls, PreparsedCertificate, SniIndex};

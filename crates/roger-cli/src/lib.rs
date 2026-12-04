@@ -250,6 +250,18 @@ pub struct ProxyArgs {
     /// Optional last-known-good snapshot cache.
     #[arg(long)]
     pub cache_path: Option<PathBuf>,
+    /// Optional Pingora engine YAML configuration file.
+    #[arg(long)]
+    pub pingora_conf: Option<PathBuf>,
+    /// Override Pingora worker thread count (CLI > pingora-conf > default).
+    #[arg(long)]
+    pub threads: Option<usize>,
+    /// Override Pingora upstream keepalive pool size (CLI > pingora-conf > default).
+    #[arg(long)]
+    pub pool_size: Option<usize>,
+    /// Override Pingora graceful shutdown grace period in seconds.
+    #[arg(long)]
+    pub grace_period_seconds: Option<u64>,
 }
 
 #[cfg(feature = "proxy")]
@@ -264,6 +276,10 @@ impl ProxyArgs {
             client_id: self.client_id.clone(),
             listener_id: self.listener_id.clone(),
             cache_path: self.cache_path.clone(),
+            pingora_conf: self.pingora_conf.clone(),
+            threads: self.threads,
+            pool_size: self.pool_size,
+            grace_period_seconds: self.grace_period_seconds,
         }
     }
 }
@@ -323,6 +339,18 @@ pub struct StandaloneArgs {
     /// Optional last-known-good proxy snapshot cache.
     #[arg(long)]
     pub cache_path: Option<PathBuf>,
+    /// Optional Pingora engine YAML configuration file.
+    #[arg(long)]
+    pub pingora_conf: Option<PathBuf>,
+    /// Override Pingora worker thread count (CLI > pingora-conf > default).
+    #[arg(long)]
+    pub threads: Option<usize>,
+    /// Override Pingora upstream keepalive pool size (CLI > pingora-conf > default).
+    #[arg(long)]
+    pub pool_size: Option<usize>,
+    /// Override Pingora graceful shutdown grace period in seconds.
+    #[arg(long)]
+    pub grace_period_seconds: Option<u64>,
 }
 
 /// Provider startup configuration passed to the integration hook.
@@ -379,6 +407,14 @@ pub struct ProxyRuntimeConfig {
     pub listener_id: String,
     /// Optional last-known-good cache.
     pub cache_path: Option<PathBuf>,
+    /// Optional Pingora engine YAML configuration file.
+    pub pingora_conf: Option<PathBuf>,
+    /// Override Pingora worker thread count.
+    pub threads: Option<usize>,
+    /// Override Pingora upstream keepalive pool size.
+    pub pool_size: Option<usize>,
+    /// Override Pingora graceful shutdown grace period in seconds.
+    pub grace_period_seconds: Option<u64>,
 }
 
 /// Integration seam retained for tests and alternate process composition.
@@ -458,6 +494,10 @@ impl RuntimeHooks for IntegratedRuntimeHooks {
             sync.cache_path = config.cache_path.clone();
             let mut data_plane = DataPlaneConfig::new(sync);
             data_plane.service_name = format!("roger-{}", config.client_id);
+            data_plane.engine.conf_path = config.pingora_conf.clone();
+            data_plane.engine.threads = config.threads;
+            data_plane.engine.upstream_keepalive_pool_size = config.pool_size;
+            data_plane.engine.grace_period_seconds = config.grace_period_seconds;
             data_plane.static_listeners.push(StaticListenerConfig::new(
                 config.listener_id,
                 config.listen.to_string(),
@@ -602,6 +642,10 @@ async fn run_standalone(
         client_id: "roger-standalone-proxy".to_owned(),
         listener_id: "web".to_owned(),
         cache_path: args.cache_path,
+        pingora_conf: args.pingora_conf,
+        threads: args.threads,
+        pool_size: args.pool_size,
+        grace_period_seconds: args.grace_period_seconds,
     };
 
     let (snapshot_tx, snapshot_rx) = watch::channel(None);

@@ -2,6 +2,7 @@
 
 use std::{
     collections::BTreeSet,
+    path::PathBuf,
     sync::Arc,
     sync::mpsc as std_mpsc,
     thread::{self, JoinHandle},
@@ -10,7 +11,7 @@ use std::{
 
 use pingora::{
     lb::{HealthCheckService, health_check::TcpHealthCheck},
-    server::Server,
+    server::{Server, configuration::ServerConf},
     services::background::background_service,
 };
 use roger_ir::{CompiledIR, ListenerProtocol};
@@ -43,11 +44,53 @@ impl StaticListenerConfig {
     }
 }
 
+/// Engine-level Pingora configuration with three-level precedence:
+/// CLI overrides > YAML file (`conf_path`) > Pingora defaults.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PingoraEngineConfig {
+    /// Optional Pingora YAML configuration file.
+    pub conf_path: Option<PathBuf>,
+    /// Override `ServerConf.threads` (also applied to the dynamic LDS service).
+    pub threads: Option<usize>,
+    /// Override `ServerConf.upstream_keepalive_pool_size`.
+    pub upstream_keepalive_pool_size: Option<usize>,
+    /// Override `ServerConf.grace_period_seconds`.
+    pub grace_period_seconds: Option<u64>,
+}
+
+impl PingoraEngineConfig {
+    /// Resolves the effective Pingora [`ServerConf`] using precedence:
+    /// explicit overrides > YAML file > defaults.
+    pub fn resolve(&self) -> Result<ServerConf, DataPlaneError> {
+        let mut conf = match &self.conf_path {
+            Some(path) => ServerConf::load_from_yaml(path.to_string_lossy().as_ref())?,
+            None => ServerConf::default(),
+        };
+        if let Some(threads) = self.threads {
+            if threads == 0 {
+                return Err(DataPlaneError::InvalidListener(
+                    "Pingora threads must be greater than zero".to_owned(),
+                ));
+            }
+            conf.threads = threads;
+        }
+        if let Some(pool_size) = self.upstream_keepalive_pool_size {
+            conf.upstream_keepalive_pool_size = pool_size;
+        }
+        if let Some(grace_period_seconds) = self.grace_period_seconds {
+            conf.grace_period_seconds = Some(grace_period_seconds);
+        }
+        Ok(conf)
+    }
+}
+
 /// Runtime options for starting the Pingora data plane.
 #[derive(Debug, Clone)]
 pub struct DataPlaneConfig {
     /// Control-plane synchronization settings.
     pub sync: ConfigSyncConfig,
+    /// Pingora engine settings (CLI overrides > YAML file > defaults).
+    pub engine: PingoraEngineConfig,
     /// An optional embedded initial configuration.
     pub initial_ir: Option<CompiledIR>,
     /// Listeners available before the first snapshot. When present, the data
@@ -64,6 +107,7 @@ impl DataPlaneConfig {
     pub fn new(sync: ConfigSyncConfig) -> Self {
         Self {
             sync,
+            engine: PingoraEngineConfig::default(),
             initial_ir: None,
             static_listeners: Vec::new(),
             service_name: "roger-dataplane".to_owned(),
@@ -229,7 +273,8 @@ impl PreparedDataPlane {
     }
 
     fn build_server(&self) -> Result<Server, DataPlaneError> {
-        let mut server = Server::new(None)?;
+        let conf = self.config.engine.resolve()?;
+        let mut server = Server::new_with_opt_and_conf(None, conf);
         server.bootstrap();
 
         let listener_manager =
@@ -244,7 +289,9 @@ impl PreparedDataPlane {
         health_registry.set_health_check(TcpHealthCheck::new());
         let mut health = HealthCheckService::new(health_registry);
         health.health_check_frequency = Some(self.config.health_check_frequency);
-        server.add_service(background_service("roger-lds", listener_manager));
+        let mut lds = background_service("roger-lds", listener_manager);
+        lds.threads = None;
+        server.add_service(lds);
         server.add_service(background_service("roger-health-check", health));
         server.add_service(background_service("roger-config-sync", syncer));
         Ok(server)
@@ -286,4 +333,65 @@ fn validate_listeners(listeners: &[StaticListenerConfig]) -> Result<(), DataPlan
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PingoraEngineConfig;
+
+    #[test]
+    fn engine_config_precedence_cli_over_yaml_over_default() {
+        let defaults = PingoraEngineConfig::default().resolve().unwrap();
+        assert_eq!(defaults.threads, 1);
+        assert_eq!(defaults.upstream_keepalive_pool_size, 128);
+
+        let temp = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            temp.path(),
+            "---\nversion: 1\nthreads: 2\nupstream_keepalive_pool_size: 256\ngrace_period_seconds: 45\n",
+        )
+        .unwrap();
+
+        let from_file = PingoraEngineConfig {
+            conf_path: Some(temp.path().to_path_buf()),
+            ..PingoraEngineConfig::default()
+        }
+        .resolve()
+        .unwrap();
+        assert_eq!(from_file.threads, 2);
+        assert_eq!(from_file.upstream_keepalive_pool_size, 256);
+        assert_eq!(from_file.grace_period_seconds, Some(45));
+
+        let overridden = PingoraEngineConfig {
+            conf_path: Some(temp.path().to_path_buf()),
+            threads: Some(4),
+            upstream_keepalive_pool_size: Some(512),
+            grace_period_seconds: Some(15),
+        }
+        .resolve()
+        .unwrap();
+        assert_eq!(overridden.threads, 4);
+        assert_eq!(overridden.upstream_keepalive_pool_size, 512);
+        assert_eq!(overridden.grace_period_seconds, Some(15));
+    }
+
+    #[test]
+    fn engine_config_rejects_zero_threads_and_missing_file() {
+        assert!(
+            PingoraEngineConfig {
+                threads: Some(0),
+                ..PingoraEngineConfig::default()
+            }
+            .resolve()
+            .is_err()
+        );
+        assert!(
+            PingoraEngineConfig {
+                conf_path: Some("/nonexistent/pingora.yaml".into()),
+                ..PingoraEngineConfig::default()
+            }
+            .resolve()
+            .is_err()
+        );
+    }
 }
