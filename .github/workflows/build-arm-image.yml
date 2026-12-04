@@ -22,6 +22,11 @@ on:
         type: boolean
         required: true
         default: true
+      mimalloc:
+        description: Enable mimalloc allocator (higher idle memory, better high-concurrency throughput)
+        type: boolean
+        required: true
+        default: false
 
 permissions:
   contents: read
@@ -105,6 +110,8 @@ jobs:
           platforms: linux/arm64
           push: ${{ inputs.push }}
           tags: ${{ steps.meta.outputs.tags }}
+          build-args: |
+            USE_MIMALLOC=${{ inputs.mimalloc }}
           cache-from: type=gha,scope=arm64-${{ matrix.target }}
           cache-to: type=gha,mode=max,scope=arm64-${{ matrix.target }}
           provenance: false
@@ -117,6 +124,7 @@ jobs:
           TAG: ${{ steps.meta.outputs.tag }}
           DIGEST: ${{ steps.build.outputs.digest }}
           PUSH_ENABLED: ${{ inputs.push }}
+          MIMALLOC_ENABLED: ${{ inputs.mimalloc }}
           BUILD_OUTCOME: ${{ steps.build.outcome }}
         run: |
           {
@@ -126,6 +134,7 @@ jobs:
             echo "| --- | --- |"
             echo "| Image | \`${IMAGE:-not generated}\` |"
             echo "| Tag | \`${TAG:-not generated}\` |"
+            echo "| Allocator | \`$([[ "${MIMALLOC_ENABLED}" == "true" ]] && echo mimalloc || echo musl)\` |"
             echo "| Digest | \`${DIGEST:-not available}\` |"
             echo "| Build outcome | \`${BUILD_OUTCOME:-unknown}\` |"
             if [[ "${PUSH_ENABLED}" == "true" && -n "${DIGEST}" ]]; then

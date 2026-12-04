@@ -23,32 +23,41 @@ RUN mkdir -p /out-dirs/var/run/roger /out-dirs/var/lib/roger \
     && chown -R 65532:65532 /out-dirs/var/run/roger /out-dirs/var/lib/roger
 
 FROM builder AS control-build
+ARG USE_MIMALLOC=false
 RUN --mount=type=cache,id=roger-musl-cargo-registry,target=/usr/local/cargo/registry \
     --mount=type=cache,id=roger-musl-cargo-git,target=/usr/local/cargo/git \
     --mount=type=cache,id=roger-musl-target-control,target=/src/target \
     target="$(rustc -vV | awk '/^host: / { print $2 }')" \
+    && features="control" \
+    && if [ "${USE_MIMALLOC}" = "true" ]; then features="${features},mimalloc"; fi \
     && cargo build --release --locked --target "${target}" -p roger-cli \
-        --no-default-features --features control,mimalloc \
+        --no-default-features --features "${features}" \
     && install -D "target/${target}/release/roger" /out/roger \
     && ! readelf -l /out/roger | grep -q INTERP
 
 FROM builder AS proxy-build
+ARG USE_MIMALLOC=false
 RUN --mount=type=cache,id=roger-musl-cargo-registry,target=/usr/local/cargo/registry \
     --mount=type=cache,id=roger-musl-cargo-git,target=/usr/local/cargo/git \
     --mount=type=cache,id=roger-musl-target-proxy,target=/src/target \
     target="$(rustc -vV | awk '/^host: / { print $2 }')" \
+    && features="proxy,vendored-openssl" \
+    && if [ "${USE_MIMALLOC}" = "true" ]; then features="${features},mimalloc"; fi \
     && cargo build --release --locked --target "${target}" -p roger-cli \
-        --no-default-features --features proxy,vendored-openssl,mimalloc \
+        --no-default-features --features "${features}" \
     && install -D "target/${target}/release/roger" /out/roger \
     && ! readelf -l /out/roger | grep -q INTERP
 
 FROM builder AS standalone-build
+ARG USE_MIMALLOC=false
 RUN --mount=type=cache,id=roger-musl-cargo-registry,target=/usr/local/cargo/registry \
     --mount=type=cache,id=roger-musl-cargo-git,target=/usr/local/cargo/git \
     --mount=type=cache,id=roger-musl-target-standalone,target=/src/target \
     target="$(rustc -vV | awk '/^host: / { print $2 }')" \
+    && features="control,proxy,vendored-openssl" \
+    && if [ "${USE_MIMALLOC}" = "true" ]; then features="${features},mimalloc"; fi \
     && cargo build --release --locked --target "${target}" -p roger-cli \
-        --no-default-features --features control,proxy,vendored-openssl,mimalloc \
+        --no-default-features --features "${features}" \
     && install -D "target/${target}/release/roger" /out/roger \
     && ! readelf -l /out/roger | grep -q INTERP
 
