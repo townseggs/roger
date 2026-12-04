@@ -62,10 +62,10 @@ impl FromStr for Endpoint {
             if !address.is_empty() {
                 return Ok(Self::Tcp(address.to_owned()));
             }
-        } else if let Some(path) = value.strip_prefix("unix://") {
-            if !path.is_empty() {
-                return Ok(Self::Unix(PathBuf::from(path)));
-            }
+        } else if let Some(path) = value.strip_prefix("unix://")
+            && !path.is_empty()
+        {
+            return Ok(Self::Unix(PathBuf::from(path)));
         }
         Err(EndpointParseError(value.to_owned()))
     }
