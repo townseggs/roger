@@ -262,15 +262,14 @@ pub(crate) fn standalone_endpoint(
         container.networks.keys().map(String::as_str),
     );
 
-    if config.use_bind_port_ip {
-        if let Some(binding) = container
+    if config.use_bind_port_ip
+        && let Some(binding) = container
             .ports
             .get(&port)
             .and_then(|bindings| bindings.iter().min_by_key(|binding| &binding.host_ip))
-        {
-            let host = normalize_host(&binding.host_ip, config)?;
-            return Some(format_address(&host, binding.host_port));
-        }
+    {
+        let host = normalize_host(&binding.host_ip, config)?;
+        return Some(format_address(&host, binding.host_port));
     }
 
     if selected_network.as_deref() == Some("host")
@@ -333,10 +332,9 @@ pub(crate) fn swarm_endpoints(
                 if selected_id
                     .as_deref()
                     .is_none_or(|id| network_id.as_deref() == Some(id))
+                    && let Some(address) = strip_cidr(address)
                 {
-                    if let Some(address) = strip_cidr(address) {
-                        addresses.insert(address.to_owned());
-                    }
+                    addresses.insert(address.to_owned());
                 }
             }
         }
@@ -388,23 +386,39 @@ pub(crate) fn build_partial(
     version: String,
 ) -> PartialIR {
     let mut clusters = Vec::new();
-    let mut web = empty_listener(
-        "web",
-        &config.http_listen,
-        ListenerProtocol::Http,
-        &config.provider_id,
-    );
-    let mut websecure = empty_listener(
-        "websecure",
-        &config.https_listen,
-        ListenerProtocol::Https,
-        &config.provider_id,
-    );
+    let mut listeners = BTreeMap::<String, Listener>::new();
 
     for workload in workloads {
         if !label_enabled(&workload.labels) || workload.endpoints.is_empty() {
             continue;
         }
+        let (listener_id, listener_address, listener_protocol) =
+            workload_listener(config, &workload.labels);
+        if let Some(existing) = listeners.get(&listener_id) {
+            if existing.address != listener_address || existing.protocol != listener_protocol {
+                warn!(
+                    workload = %workload.name,
+                    listener_id = %listener_id,
+                    existing_address = %existing.address,
+                    existing_protocol = ?existing.protocol,
+                    requested_address = %listener_address,
+                    requested_protocol = ?listener_protocol,
+                    "conflicting Docker listener declaration; skipping workload"
+                );
+                continue;
+            }
+        } else {
+            listeners.insert(
+                listener_id.clone(),
+                empty_listener(
+                    &listener_id,
+                    &listener_address,
+                    listener_protocol,
+                    &config.provider_id,
+                ),
+            );
+        }
+
         let filter_ids = workload
             .labels
             .get("roger.middlewares")
@@ -437,29 +451,99 @@ pub(crate) fn build_partial(
             filter_ids,
             metadata,
         };
-        if label_tls(&workload.labels) {
-            websecure.routes.push(route);
-        } else {
-            web.routes.push(route);
+        if let Some(listener) = listeners.get_mut(&listener_id) {
+            listener.routes.push(route);
         }
     }
 
-    let mut listeners = Vec::new();
-    if !web.routes.is_empty() {
-        listeners.push(web);
-    }
-    if !websecure.routes.is_empty() {
-        listeners.push(websecure);
-    }
     clusters.sort_by(|left, right| left.id.cmp(&right.id));
 
     PartialIR {
         source: config.provider_id.clone(),
         version,
-        listeners,
+        listeners: listeners.into_values().collect(),
         clusters,
         metadata: source_metadata(&config.provider_id, "docker"),
         ..PartialIR::default()
+    }
+}
+
+fn workload_listener(
+    config: &DockerProviderConfig,
+    labels: &BTreeMap<String, String>,
+) -> (String, String, ListenerProtocol) {
+    let protocol = if label_tls(labels) {
+        ListenerProtocol::Https
+    } else {
+        ListenerProtocol::Http
+    };
+    let configured_address = labels
+        .get("roger.listen")
+        .map(|address| address.trim())
+        .filter(|address| !address.is_empty());
+    let address = configured_address
+        .map(str::to_owned)
+        .unwrap_or_else(|| match protocol {
+            ListenerProtocol::Https => config.https_listen.clone(),
+            _ => config.http_listen.clone(),
+        });
+    let listener_id = labels
+        .get("roger.listener")
+        .map(|listener| listener.trim())
+        .filter(|listener| !listener.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            if configured_address.is_some() {
+                automatic_listener_id(protocol, &address)
+            } else {
+                default_listener_id(protocol).to_owned()
+            }
+        });
+    (listener_id, address, protocol)
+}
+
+fn default_listener_id(protocol: ListenerProtocol) -> &'static str {
+    if protocol == ListenerProtocol::Https {
+        "websecure"
+    } else {
+        "web"
+    }
+}
+
+fn automatic_listener_id(protocol: ListenerProtocol, address: &str) -> String {
+    let scheme = if protocol == ListenerProtocol::Https {
+        "https"
+    } else {
+        "http"
+    };
+    format!("{scheme}-{}", normalize_listener_address(address))
+}
+
+fn normalize_listener_address(address: &str) -> String {
+    let mut normalized = String::new();
+    for character in address.to_ascii_lowercase().chars() {
+        match character {
+            'a'..='z' | '0'..='9' | '.' => normalized.push(character),
+            ':' => {
+                push_id_separator(&mut normalized);
+                normalized.push_str("v6");
+                push_id_separator(&mut normalized);
+            }
+            '[' | ']' => {}
+            _ => push_id_separator(&mut normalized),
+        }
+    }
+    let normalized = normalized.trim_matches('-');
+    if normalized.is_empty() {
+        "address".to_owned()
+    } else {
+        normalized.to_owned()
+    }
+}
+
+fn push_id_separator(value: &mut String) {
+    if !value.is_empty() && !value.ends_with('-') {
+        value.push('-');
     }
 }
 
@@ -686,6 +770,17 @@ mod tests {
                 ("back".to_owned(), "10.1.0.8".to_owned()),
             ]),
             ports: BTreeMap::new(),
+        }
+    }
+
+    fn workload(name: &str, pairs: &[(&str, &str)]) -> DiscoveredWorkload {
+        DiscoveredWorkload {
+            name: name.to_owned(),
+            labels: labels(pairs),
+            endpoints: vec![Endpoint {
+                address: "10.0.0.8:8080".to_owned(),
+                weight: 1,
+            }],
         }
     }
 
@@ -1057,6 +1152,158 @@ mod tests {
         );
         assert!(partial.listeners.is_empty());
         assert!(partial.clusters.is_empty());
+    }
+
+    #[test]
+    fn custom_listen_without_listener_generates_a_stable_id() {
+        let partial = build_partial(
+            &config(),
+            vec![workload(
+                "fnos",
+                &[("roger.enable", "true"), ("roger.listen", "[::]:10180")],
+            )],
+            "v1".to_owned(),
+        );
+        assert_eq!(partial.listeners.len(), 1);
+        assert_eq!(partial.listeners[0].address, "[::]:10180");
+        assert_eq!(partial.listeners[0].protocol, ListenerProtocol::Http);
+        assert_ne!(partial.listeners[0].id, "web");
+        assert_eq!(
+            partial.listeners[0].id,
+            automatic_listener_id(ListenerProtocol::Http, "[::]:10180")
+        );
+    }
+
+    #[test]
+    fn different_custom_listen_addresses_create_independent_listeners() {
+        let partial = build_partial(
+            &config(),
+            vec![
+                workload(
+                    "api-a",
+                    &[("roger.enable", "true"), ("roger.listen", "[::]:10180")],
+                ),
+                workload(
+                    "api-b",
+                    &[("roger.enable", "true"), ("roger.listen", "[::]:10181")],
+                ),
+            ],
+            "v1".to_owned(),
+        );
+        assert_eq!(partial.listeners.len(), 2);
+        let addresses = partial
+            .listeners
+            .iter()
+            .map(|listener| listener.address.as_str())
+            .collect::<BTreeSet<_>>();
+        assert_eq!(addresses, BTreeSet::from(["[::]:10180", "[::]:10181"]));
+    }
+
+    #[test]
+    fn workloads_with_the_same_listener_merge_routes() {
+        let partial = build_partial(
+            &config(),
+            vec![
+                workload(
+                    "fnos-main",
+                    &[
+                        ("roger.enable", "true"),
+                        ("roger.listener", "fnos"),
+                        ("roger.listen", "[::]:10180"),
+                    ],
+                ),
+                workload(
+                    "fnos-admin",
+                    &[
+                        ("roger.enable", "true"),
+                        ("roger.listener", "fnos"),
+                        ("roger.listen", "[::]:10180"),
+                    ],
+                ),
+            ],
+            "v1".to_owned(),
+        );
+        assert_eq!(partial.listeners.len(), 1);
+        assert_eq!(partial.listeners[0].id, "fnos");
+        assert_eq!(partial.listeners[0].routes.len(), 2);
+        assert_eq!(partial.clusters.len(), 2);
+    }
+
+    #[test]
+    fn conflicting_listener_declarations_skip_only_the_conflicting_workload() {
+        let partial = build_partial(
+            &config(),
+            vec![
+                workload(
+                    "fnos-main",
+                    &[
+                        ("roger.enable", "true"),
+                        ("roger.listener", "fnos"),
+                        ("roger.listen", "[::]:10180"),
+                    ],
+                ),
+                workload(
+                    "fnos-conflict",
+                    &[
+                        ("roger.enable", "true"),
+                        ("roger.listener", "fnos"),
+                        ("roger.listen", "[::]:10181"),
+                    ],
+                ),
+                workload("normal", &[("roger.enable", "true")]),
+            ],
+            "v1".to_owned(),
+        );
+        assert_eq!(partial.listeners.len(), 2);
+        let fnos = partial
+            .listeners
+            .iter()
+            .find(|listener| listener.id == "fnos")
+            .unwrap();
+        assert_eq!(fnos.address, "[::]:10180");
+        assert_eq!(fnos.routes.len(), 1);
+        assert_eq!(fnos.routes[0].id, "fnos-main");
+        assert!(
+            partial
+                .listeners
+                .iter()
+                .any(|listener| listener.id == "web")
+        );
+        assert_eq!(
+            partial
+                .clusters
+                .iter()
+                .map(|cluster| cluster.id.as_str())
+                .collect::<BTreeSet<_>>(),
+            BTreeSet::from(["fnos-main", "normal"])
+        );
+    }
+
+    #[test]
+    fn listeners_without_custom_labels_keep_legacy_defaults() {
+        let config = DockerProviderConfig {
+            http_listen: "0.0.0.0:18080".to_owned(),
+            https_listen: "0.0.0.0:18443".to_owned(),
+            ..config()
+        };
+        let partial = build_partial(
+            &config,
+            vec![
+                workload("http-api", &[("roger.enable", "true")]),
+                workload(
+                    "https-api",
+                    &[("roger.enable", "true"), ("roger.tls", "true")],
+                ),
+            ],
+            "v1".to_owned(),
+        );
+        assert_eq!(partial.listeners.len(), 2);
+        assert_eq!(partial.listeners[0].id, "web");
+        assert_eq!(partial.listeners[0].address, "0.0.0.0:18080");
+        assert_eq!(partial.listeners[0].protocol, ListenerProtocol::Http);
+        assert_eq!(partial.listeners[1].id, "websecure");
+        assert_eq!(partial.listeners[1].address, "0.0.0.0:18443");
+        assert_eq!(partial.listeners[1].protocol, ListenerProtocol::Https);
     }
 
     #[test]
