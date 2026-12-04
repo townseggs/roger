@@ -162,22 +162,29 @@ impl DynamicListenerManager {
 
         self.inner.runtime.publish_prepared(Arc::clone(&state));
 
-        let mut active = self.inner.active.lock().await;
-        for prepared in prepared {
-            let (stop, shutdown) = watch::channel(false);
-            let proxy = Arc::clone(&self.inner.proxy);
-            let task = tokio::spawn(run_accept_loop(
-                prepared.listener,
-                proxy,
-                prepared.tls,
-                shutdown,
-            ));
-            active.insert(prepared.key, RunningListener { stop, task });
-        }
-        for key in to_remove {
-            if let Some(running) = active.remove(&key) {
-                let _ = running.stop.send(true);
+        let removed = {
+            let mut active = self.inner.active.lock().await;
+            for prepared in prepared {
+                let (stop, shutdown) = watch::channel(false);
+                let proxy = Arc::clone(&self.inner.proxy);
+                let task = tokio::spawn(run_accept_loop(
+                    prepared.listener,
+                    proxy,
+                    prepared.tls,
+                    shutdown,
+                ));
+                active.insert(prepared.key, RunningListener { stop, task });
             }
+            to_remove
+                .into_iter()
+                .filter_map(|key| active.remove(&key))
+                .collect::<Vec<_>>()
+        };
+        for listener in &removed {
+            let _ = listener.stop.send(true);
+        }
+        for listener in removed {
+            let _ = listener.task.await;
         }
         Ok(())
     }

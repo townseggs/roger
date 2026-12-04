@@ -683,16 +683,10 @@ async fn dynamic_listener_adds_and_removes_ports_without_restarting_kept_port() 
     let removed_hash = compute_hash(&removed);
     harness.commands.send(snapshot(removed)).unwrap();
     wait_for_request(&mut harness.events, &removed_hash, true).await;
-    timeout(Duration::from_secs(5), async {
-        loop {
-            if TcpStream::connect(port_one).await.is_err() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("removed listener port was not released");
+    assert!(
+        TcpStream::connect(port_one).await.is_err(),
+        "removed listener port must be released before Ack"
+    );
     wait_for_body(port_two, "/still-here", "lds-dynamic:/still-here").await;
 
     harness.stop().await;
