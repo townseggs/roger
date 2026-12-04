@@ -4,6 +4,10 @@ use clap::Parser;
 use roger_cli::{Cli, IntegratedRuntimeHooks, run};
 use tokio::sync::watch;
 
+#[cfg(feature = "mimalloc")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();

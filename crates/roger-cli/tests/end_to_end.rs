@@ -144,10 +144,10 @@ clusters:
 async fn wait_for_body(address: SocketAddr, path: &str, expected: &str) -> String {
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
-        if let Ok(body) = http_get(address, path).await {
-            if body == expected {
-                return body;
-            }
+        if let Ok(body) = http_get(address, path).await
+            && body == expected
+        {
+            return body;
         }
         if Instant::now() >= deadline {
             panic!("timed out waiting for `{expected}` from {address}{path}");
@@ -159,19 +159,19 @@ async fn wait_for_body(address: SocketAddr, path: &str, expected: &str) -> Strin
 async fn wait_for_ack(address: SocketAddr, client_id: &str) -> Value {
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
-        if let Ok(body) = http_get(address, "/status").await {
-            if let Ok(status) = serde_json::from_str::<Value>(&body) {
-                let hash = status["hash"].as_str();
-                let acknowledged = status["clients"].as_array().is_some_and(|clients| {
-                    clients.iter().any(|client| {
-                        client["client_id"] == client_id
-                            && client["acknowledged_hash"].as_str() == hash
-                            && hash.is_some()
-                    })
-                });
-                if acknowledged {
-                    return status;
-                }
+        if let Ok(body) = http_get(address, "/status").await
+            && let Ok(status) = serde_json::from_str::<Value>(&body)
+        {
+            let hash = status["hash"].as_str();
+            let acknowledged = status["clients"].as_array().is_some_and(|clients| {
+                clients.iter().any(|client| {
+                    client["client_id"] == client_id
+                        && client["acknowledged_hash"].as_str() == hash
+                        && hash.is_some()
+                })
+            });
+            if acknowledged {
+                return status;
             }
         }
         if Instant::now() >= deadline {

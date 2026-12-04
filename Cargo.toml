@@ -37,3 +37,9 @@ tonic-build = "0.13.1"
 [workspace.lints.rust]
 unsafe_code = "forbid"
 
+[profile.release]
+strip = "symbols"
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+
